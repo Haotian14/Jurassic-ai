@@ -1,0 +1,207 @@
+"""Grid-based modular industrial layout solver for JWE1 parks (Phase 3)."""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass, field
+
+from ..bridge.models import CommandItem
+from ..optimizer.planner import EnclosurePlan
+
+
+@dataclass(frozen=True)
+class Vec2:
+    x: float
+    z: float
+
+
+@dataclass
+class PlacedBuilding:
+    building_type: str
+    label: str
+    position: Vec2
+    rotation_deg: float = 0.0
+
+
+@dataclass
+class PlacedFenceSegment:
+    fence_type: str
+    start: Vec2
+    end: Vec2
+
+
+@dataclass
+class IndustrialParkBlueprint:
+    origin: Vec2
+    width_m: float
+    depth_m: float
+    buildings: list[PlacedBuilding] = field(default_factory=list)
+    fences: list[PlacedFenceSegment] = field(default_factory=list)
+    enclosures: list[EnclosurePlan] = field(default_factory=list)
+
+    def to_commands(self) -> list[CommandItem]:
+        """Compile blueprint into structured Phase 3 protocol CommandItems."""
+        cmds: list[CommandItem] = []
+        for seg in self.fences:
+            cmds.append(
+                CommandItem(
+                    cmd_id=f"fence-{uuid.uuid4().hex[:6]}",
+                    type="fence_place",
+                    priority="low",
+                    params={
+                        "fence_type": seg.fence_type,
+                        "start": {"x": seg.start.x, "y": 0.0, "z": seg.start.z},
+                        "end": {"x": seg.end.x, "y": 0.0, "z": seg.end.z},
+                    },
+                )
+            )
+        for b in self.buildings:
+            cmds.append(
+                CommandItem(
+                    cmd_id=f"build-{uuid.uuid4().hex[:6]}",
+                    type="build_place",
+                    priority="low",
+                    params={
+                        "building_type": b.building_type,
+                        "label": b.label,
+                        "position": {"x": b.position.x, "y": 0.0, "z": b.position.z},
+                        "rotation_deg": b.rotation_deg,
+                    },
+                )
+            )
+        return cmds
+
+    def render_ascii(self, cols: int = 56, rows: int = 24) -> str:
+        """Render a compact ASCII top-down map of the planned industrial park."""
+        grid = [["." for _ in range(cols)] for _ in range(rows)]
+
+        def to_cell(v: Vec2) -> tuple[int, int]:
+            c = int(((v.x - self.origin.x) / max(1.0, self.width_m)) * (cols - 1))
+            r = int(((v.z - self.origin.z) / max(1.0, self.depth_m)) * (rows - 1))
+            return max(0, min(cols - 1, c)), max(0, min(rows - 1, r))
+
+        # Draw fences
+        for seg in self.fences:
+            c0, r0 = to_cell(seg.start)
+            c1, r1 = to_cell(seg.end)
+            steps = max(abs(c1 - c0), abs(r1 - r0), 1)
+            for i in range(steps + 1):
+                c = round(c0 + (c1 - c0) * i / steps)
+                r = round(r0 + (r1 - r0) * i / steps)
+                grid[r][c] = "#"
+
+        # Draw buildings with legend characters
+        legend = {
+            "Hatchery": "H",
+            "ViewingGallery": "V",
+            "PowerStation": "P",
+            "Substation": "p",
+            "ACUCenter": "A",
+            "RangerStation": "R",
+            "EmergencyShelter": "S",
+            "Restaurant": "F",
+            "ClothesShop": "C",
+            "Arcade": "G",
+            "Restroom": "T",
+            "Feeder": "f",
+        }
+        for b in self.buildings:
+            c, r = to_cell(b.position)
+            grid[r][c] = legend.get(b.building_type, "B")
+
+        header = "Legend: #=Fence H=Hatchery V=Gallery f=Feeder P=Power A=ACU R=Ranger S=Shelter F/C/G/T=GuestHub"
+        return header + "\n" + "\n".join("".join(row) for row in grid)
+
+
+class IndustrialLayoutSolver:
+    """Places standardized modular enclosures along a central high-coverage guest/ops spine."""
+
+    def __init__(
+        self,
+        origin: Vec2 = Vec2(0.0, 0.0),
+        enclosure_w: float = 110.0,
+        enclosure_d: float = 95.0,
+        spine_w: float = 50.0,
+    ) -> None:
+        self.origin = origin
+        self.enclosure_w = enclosure_w
+        self.enclosure_d = enclosure_d
+        self.spine_w = spine_w
+
+    def solve(self, enclosures: list[EnclosurePlan]) -> IndustrialParkBlueprint:
+        n_rows = max(1, (len(enclosures) + 1) // 2)
+        total_w = self.enclosure_w * 2 + self.spine_w + 20.0
+        total_d = n_rows * (self.enclosure_d + 15.0) + 60.0
+        bp = IndustrialParkBlueprint(
+            origin=self.origin,
+            width_m=total_w,
+            depth_m=total_d,
+            enclosures=enclosures,
+        )
+
+        spine_cx = self.origin.x + self.enclosure_w + self.spine_w / 2.0 + 10.0
+
+        # 1. Central Operations & Power Block at the head of the spine (fast ACU/Ranger dispatch)
+        ops_z = self.origin.z + 20.0
+        bp.buildings.extend(
+            [
+                PlacedBuilding("PowerStation", "OPS-Power-1", Vec2(spine_cx - 25.0, ops_z), 0.0),
+                PlacedBuilding("ACUCenter", "OPS-ACU-1", Vec2(spine_cx, ops_z), 0.0),
+                PlacedBuilding("RangerStation", "OPS-Ranger-1", Vec2(spine_cx + 25.0, ops_z), 0.0),
+            ]
+        )
+
+        # 2. Modular Enclosures (left & right of the central guest spine)
+        for idx, enc in enumerate(enclosures):
+            row = idx // 2
+            is_right = (idx % 2) == 1
+            x0 = (
+                (spine_cx + self.spine_w / 2.0)
+                if is_right
+                else (self.origin.x + 10.0)
+            )
+            z0 = self.origin.z + 55.0 + row * (self.enclosure_d + 15.0)
+            x1 = x0 + self.enclosure_w
+            z1 = z0 + self.enclosure_d
+
+            fence_type = (
+                "HeavySteelElectricFence"
+                if "Carnivore" in enc.theme
+                else "LightSteelFence"
+            )
+            # 4 perimeter fence segments
+            bp.fences.extend(
+                [
+                    PlacedFenceSegment(fence_type, Vec2(x0, z0), Vec2(x1, z0)),
+                    PlacedFenceSegment(fence_type, Vec2(x1, z0), Vec2(x1, z1)),
+                    PlacedFenceSegment(fence_type, Vec2(x1, z1), Vec2(x0, z1)),
+                    PlacedFenceSegment(fence_type, Vec2(x0, z1), Vec2(x0, z0)),
+                ]
+            )
+
+            # Viewing Gallery facing the central guest spine + Hatchery + Feeder
+            gallery_x = x0 if is_right else x1
+            gallery_rot = 270.0 if is_right else 90.0
+            bp.buildings.extend(
+                [
+                    PlacedBuilding("ViewingGallery", f"{enc.enclosure_id}-Gallery", Vec2(gallery_x, (z0 + z1) / 2.0), gallery_rot),
+                    PlacedBuilding("Hatchery", f"{enc.enclosure_id}-Hatchery", Vec2((x0 + x1) / 2.0, z0), 180.0),
+                    PlacedBuilding("Feeder", f"{enc.enclosure_id}-Feeder", Vec2((x0 + x1) / 2.0, (z0 + z1) / 2.0), 0.0),
+                ]
+            )
+
+            # High-coverage Guest Hub + Emergency Shelter along the spine for each row
+            if not is_right:
+                hub_z = (z0 + z1) / 2.0
+                bp.buildings.extend(
+                    [
+                        PlacedBuilding("EmergencyShelter", f"HUB-{row + 1}-Shelter", Vec2(spine_cx, hub_z - 22.0)),
+                        PlacedBuilding("Restaurant", f"HUB-{row + 1}-Food", Vec2(spine_cx - 10.0, hub_z - 5.0)),
+                        PlacedBuilding("ClothesShop", f"HUB-{row + 1}-Shop", Vec2(spine_cx + 10.0, hub_z - 5.0)),
+                        PlacedBuilding("Arcade", f"HUB-{row + 1}-Fun", Vec2(spine_cx - 10.0, hub_z + 12.0)),
+                        PlacedBuilding("Restroom", f"HUB-{row + 1}-Restroom", Vec2(spine_cx + 10.0, hub_z + 12.0)),
+                        PlacedBuilding("Substation", f"HUB-{row + 1}-Substation", Vec2(spine_cx, hub_z + 28.0)),
+                    ]
+                )
+
+        return bp

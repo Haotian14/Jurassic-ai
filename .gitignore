@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# Runtime IPC / bridge exchange files
+runtime/
+*.tmp
+*.lock
+state.json
+command.json
+ack.json
+
+# Game assets, unpacked OVL/OVS, compiled Lua, external tools, and backups (never commit game files)
+tools/
+unpacked/
+backups/
+*.ovl
+*.ovs
+*.aux
+*.luac
+*.bin
+
+# Logs
+*.log
+logs/
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

@@ -1,0 +1,182 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://jurassic-ai.local/protocol/v0.1.0/state.schema.json",
+  "title": "JurassicAI GameState Snapshot (v0.1.0-draft)",
+  "description": "Periodic state snapshot exported from the JWE1 ACSE Lua Mod to the external Python planner.",
+  "type": "object",
+  "required": ["schema_version", "seq", "timestamp_ms", "park"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "0.1.0"
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Monotonically increasing snapshot sequence number."
+    },
+    "timestamp_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Host or game wall-clock timestamp in milliseconds."
+    },
+    "game_time_sec": {
+      "type": ["number", "null"],
+      "description": "Elapsed in-game simulation time in seconds."
+    },
+    "is_paused": {
+      "type": ["boolean", "null"],
+      "description": "Whether the game simulation is currently paused."
+    },
+    "island_id": {
+      "type": ["string", "null"],
+      "description": "Current island identifier (e.g., Isla Matanceros, Isla Muerta)."
+    },
+    "park": {
+      "type": "object",
+      "required": ["cash"],
+      "additionalProperties": true,
+      "properties": {
+        "cash": {
+          "type": "number",
+          "description": "Current park funds."
+        },
+        "income_per_min": {
+          "type": ["number", "null"]
+        },
+        "star_rating": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 5
+        },
+        "dinosaur_rating": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 5
+        },
+        "facility_rating": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 5
+        },
+        "guest_count": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "shelters_open": {
+          "type": ["boolean", "null"]
+        }
+      }
+    },
+    "power": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "properties": {
+        "total_output": { "type": ["number", "null"] },
+        "total_usage": { "type": ["number", "null"] },
+        "outage_building_ids": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "weather": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "properties": {
+        "state": {
+          "type": ["string", "null"],
+          "description": "e.g. clear, rain, storm, twister"
+        },
+        "storm_warning": {
+          "type": ["boolean", "null"]
+        },
+        "severity": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "dinosaurs": {
+      "type": "array",
+      "description": "All active dinosaur entities in the park.",
+      "items": {
+        "type": "object",
+        "required": ["id", "species"],
+        "additionalProperties": true,
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": ["string", "null"] },
+          "species": { "type": "string" },
+          "rating": { "type": ["number", "null"] },
+          "health": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+          "comfort": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+          "comfort_threshold": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+          "food": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+          "water": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+          "age": { "type": ["number", "null"] },
+          "is_diseased": { "type": ["boolean", "null"] },
+          "disease_id": { "type": ["string", "null"] },
+          "is_sedated": { "type": ["boolean", "null"] },
+          "is_escaped": { "type": ["boolean", "null"] },
+          "is_panicking": { "type": ["boolean", "null"] },
+          "position": { "$ref": "#/$defs/vec3" }
+        }
+      }
+    },
+    "buildings": {
+      "type": "array",
+      "description": "Tracked park buildings, feeders, shelters, power stations, and fences/gates.",
+      "items": {
+        "type": "object",
+        "required": ["id", "type"],
+        "additionalProperties": true,
+        "properties": {
+          "id": { "type": "string" },
+          "type": { "type": "string" },
+          "name": { "type": ["string", "null"] },
+          "is_powered": { "type": ["boolean", "null"] },
+          "is_damaged": { "type": ["boolean", "null"] },
+          "health": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+          "feeder_reserves": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+          "position": { "$ref": "#/$defs/vec3" }
+        }
+      }
+    },
+    "alerts": {
+      "type": "array",
+      "description": "Active emergency or operational alerts detected in-game.",
+      "items": {
+        "type": "object",
+        "required": ["type"],
+        "additionalProperties": true,
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "e.g. storm_incoming, dino_escaped, dino_diseased, power_outage, fence_broken, feeder_empty"
+          },
+          "target_id": { "type": ["string", "null"] },
+          "severity": {
+            "type": "string",
+            "enum": ["info", "warning", "critical"]
+          },
+          "message": { "type": ["string", "null"] }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "vec3": {
+      "type": ["object", "null"],
+      "required": ["x", "y", "z"],
+      "additionalProperties": false,
+      "properties": {
+        "x": { "type": "number" },
+        "y": { "type": "number" },
+        "z": { "type": "number" }
+      }
+    }
+  }
+}

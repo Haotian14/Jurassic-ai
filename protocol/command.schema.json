@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://jurassic-ai.local/protocol/v0.1.0/command.schema.json",
+  "title": "JurassicAI CommandBatch & Ack (v0.1.0-draft)",
+  "description": "Structured command batch (AI -> Mod) and execution acknowledgement (Mod -> AI).",
+  "oneOf": [
+    { "$ref": "#/$defs/command_batch" },
+    { "$ref": "#/$defs/command_ack" }
+  ],
+  "$defs": {
+    "command_batch": {
+      "type": "object",
+      "required": ["schema_version", "kind", "batch_id", "issued_at_ms", "commands"],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "type": "string", "const": "0.1.0" },
+        "kind": { "type": "string", "const": "command_batch" },
+        "batch_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Unique identifier for idempotent processing by Lua Mod."
+        },
+        "issued_at_ms": { "type": "integer", "minimum": 0 },
+        "ttl_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "default": 5000,
+          "description": "Commands older than issued_at_ms + ttl_ms should be discarded."
+        },
+        "commands": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/command_item" }
+        }
+      }
+    },
+    "command_item": {
+      "type": "object",
+      "required": ["cmd_id", "type", "priority", "params"],
+      "additionalProperties": false,
+      "properties": {
+        "cmd_id": { "type": "string", "minLength": 1 },
+        "type": {
+          "type": "string",
+          "enum": [
+            "ping",
+            "shelter_open_all",
+            "shelter_close_all",
+            "acu_tranquilize",
+            "acu_transport",
+            "ranger_medicate",
+            "ranger_repair",
+            "ranger_resupply_feeder",
+            "hatchery_incubate",
+            "hatchery_release",
+            "build_place",
+            "fence_place"
+          ],
+          "description": "Phase 2 implements emergency commands (shelter/acu/ranger); Phase 3 explores hatchery/build."
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["emergency", "high", "normal", "low"]
+        },
+        "params": {
+          "type": "object",
+          "description": "Action-specific parameters (e.g. target_id, destination vec3, species_id)."
+        }
+      }
+    },
+    "command_ack": {
+      "type": "object",
+      "required": ["schema_version", "kind", "batch_id", "processed_at_ms", "results"],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "type": "string", "const": "0.1.0" },
+        "kind": { "type": "string", "const": "command_ack" },
+        "batch_id": { "type": "string", "minLength": 1 },
+        "processed_at_ms": { "type": "integer", "minimum": 0 },
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["cmd_id", "status"],
+            "additionalProperties": false,
+            "properties": {
+              "cmd_id": { "type": "string", "minLength": 1 },
+              "status": {
+                "type": "string",
+                "enum": ["ok", "rejected", "unsupported", "expired", "error"]
+              },
+              "error_code": { "type": ["string", "null"] },
+              "message": { "type": ["string", "null"] }
+            }
+          }
+        }
+      }
+    }
+  }
+}

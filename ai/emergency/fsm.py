@@ -1,0 +1,145 @@
+"""Deterministic, highest-priority Emergency Reflex State Machine (Phase 2)."""
+
+from __future__ import annotations
+
+import time
+import uuid
+
+from ..bridge.models import CommandItem, GameStateSnapshot
+
+
+class EmergencyReflexFSM:
+    """Evaluates each GameStateSnapshot and emits urgent reflex commands with cooldowns.
+
+    Priority order:
+      1. Storm warning -> open all visitor shelters; storm cleared -> close all shelters
+      2. Escaped / rampaging dinosaur -> dispatch ACU helicopter to tranquilize
+      3. Diseased dinosaur -> dispatch Ranger team to medicate
+      4. Damaged building -> dispatch Ranger team to repair
+      5. Low feeder (<= 25%) -> dispatch Ranger team to resupply
+    """
+
+    def __init__(
+        self,
+        shelter_cooldown_sec: float = 15.0,
+        vehicle_target_cooldown_sec: float = 30.0,
+        feeder_resupply_threshold: float = 0.25,
+    ) -> None:
+        self.shelter_cooldown_sec = shelter_cooldown_sec
+        self.vehicle_target_cooldown_sec = vehicle_target_cooldown_sec
+        self.feeder_resupply_threshold = feeder_resupply_threshold
+        self._cooldowns: dict[str, float] = {}
+        self._storm_opened_shelters: bool = False
+
+    def _ready(self, key: str, cooldown_sec: float, now: float) -> bool:
+        return (now - self._cooldowns.get(key, 0.0)) >= cooldown_sec
+
+    def _mark(self, key: str, now: float) -> None:
+        self._cooldowns[key] = now
+
+    @staticmethod
+    def _cmd_id(prefix: str) -> str:
+        return f"{prefix}-{uuid.uuid4().hex[:6]}"
+
+    def evaluate(
+        self, snap: GameStateSnapshot, now: float | None = None
+    ) -> list[CommandItem]:
+        now = time.monotonic() if now is None else now
+        commands: list[CommandItem] = []
+
+        # 1. Storm Reflex (Shelters)
+        if snap.weather is not None:
+            storm_active = bool(snap.weather.storm_warning)
+            shelters_open = snap.park.shelters_open
+
+            if storm_active and shelters_open is not True:
+                if self._ready("shelter:open", self.shelter_cooldown_sec, now):
+                    commands.append(
+                        CommandItem(
+                            cmd_id=self._cmd_id("shelter-open"),
+                            type="shelter_open_all",
+                            priority="emergency",
+                            params={},
+                        )
+                    )
+                    self._mark("shelter:open", now)
+                    self._storm_opened_shelters = True
+            elif not storm_active and self._storm_opened_shelters and shelters_open is True:
+                if self._ready("shelter:close", self.shelter_cooldown_sec, now):
+                    commands.append(
+                        CommandItem(
+                            cmd_id=self._cmd_id("shelter-close"),
+                            type="shelter_close_all",
+                            priority="high",
+                            params={},
+                        )
+                    )
+                    self._mark("shelter:close", now)
+                    self._storm_opened_shelters = False
+
+        # 2. Escaped / Fence-Attacking Dinosaur Reflex (ACU Tranquilize)
+        for d in snap.dinosaurs:
+            if d.is_dead or d.is_sedated:
+                continue
+            if d.is_escaped:
+                key = f"acu:{d.id}"
+                if self._ready(key, self.vehicle_target_cooldown_sec, now):
+                    commands.append(
+                        CommandItem(
+                            cmd_id=self._cmd_id("acu-tranq"),
+                            type="acu_tranquilize",
+                            priority="emergency",
+                            params={"target_id": d.id, "species": d.species},
+                        )
+                    )
+                    self._mark(key, now)
+
+        # 3. Diseased Dinosaur Reflex (Ranger Medicate)
+        for d in snap.dinosaurs:
+            if d.is_dead:
+                continue
+            if d.is_diseased:
+                key = f"medicate:{d.id}"
+                if self._ready(key, self.vehicle_target_cooldown_sec, now):
+                    commands.append(
+                        CommandItem(
+                            cmd_id=self._cmd_id("ranger-med"),
+                            type="ranger_medicate",
+                            priority="high",
+                            params={"target_id": d.id, "disease_id": d.disease_id},
+                        )
+                    )
+                    self._mark(key, now)
+
+        # 4 & 5. Building Damage & Feeder Resupply Reflex (Ranger)
+        for b in snap.buildings:
+            if b.is_damaged and not b.is_under_repair:
+                key = f"repair:{b.id}"
+                if self._ready(key, self.vehicle_target_cooldown_sec, now):
+                    commands.append(
+                        CommandItem(
+                            cmd_id=self._cmd_id("ranger-repair"),
+                            type="ranger_repair",
+                            priority="high",
+                            params={"target_id": b.id},
+                        )
+                    )
+                    self._mark(key, now)
+
+            if (
+                b.feeder_reserves is not None
+                and b.feeder_reserves <= self.feeder_resupply_threshold
+            ):
+                key = f"feeder:{b.id}"
+                if self._ready(key, self.vehicle_target_cooldown_sec, now):
+                    commands.append(
+                        CommandItem(
+                            cmd_id=self._cmd_id("ranger-feeder"),
+                            type="ranger_resupply_feeder",
+                            priority="normal",
+                            params={"target_id": b.id},
+                        )
+                    )
+                    self._mark(key, now)
+
+        return commands
