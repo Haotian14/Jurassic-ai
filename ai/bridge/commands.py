@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 import uuid
 from pathlib import Path
+from typing import Optional
 
 from .models import CommandBatch, CommandItem
 
@@ -15,12 +16,21 @@ class CommandDispatcher:
     def __init__(self, command_path: Path) -> None:
         self.command_path = command_path
 
-    def send(self, commands: list[CommandItem], ttl_ms: int = 5000) -> CommandBatch:
+    def send(
+        self,
+        commands: list[CommandItem],
+        ttl_ms: int = 5000,
+        ref_fast_seq: Optional[int] = None,
+        max_seq_lag: Optional[int] = None,
+    ) -> CommandBatch:
         now_ms = int(time.time() * 1000)
         batch = CommandBatch(
+            schema_version="0.2.0",
             batch_id=f"batch-{now_ms}-{uuid.uuid4().hex[:6]}",
             issued_at_ms=now_ms,
             ttl_ms=ttl_ms,
+            ref_fast_seq=ref_fast_seq,
+            max_seq_lag=max_seq_lag,
             commands=commands,
         )
         self.command_path.parent.mkdir(parents=True, exist_ok=True)

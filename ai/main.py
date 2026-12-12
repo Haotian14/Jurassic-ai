@@ -1,4 +1,4 @@
-"""Phase 1 & Phase 2 CLI: live monitor, AI Copilot (Emergency FSM), and command tester."""
+"""Jurassic-ai CLI: live monitor, Phase 4 AI Copilot, map probe, command tester, and 5-star planner."""
 
 from __future__ import annotations
 
@@ -6,13 +6,17 @@ import argparse
 import time
 import uuid
 from pathlib import Path
+from typing import Optional
 
 from .bridge.commands import CommandDispatcher
 from .bridge.models import CommandAck, CommandItem, GameStateSnapshot
 from .bridge.watcher import DEFAULT_JWE_LOG, LogStateWatcher
+from .bridge.world_model import WorldModel
+from .campaign.automation import CampaignAutomationController
 from .emergency.fsm import EmergencyReflexFSM
 from .layout.solver import IndustrialLayoutSolver
 from .optimizer.planner import plan_cohabitation_park, rank_species_by_roi
+from .tactical.executor import TacticalExecutor
 
 
 def _fmt_pct(val: float | None) -> str:
@@ -22,7 +26,9 @@ def _fmt_pct(val: float | None) -> str:
     return f"{pct:5.1f}%"
 
 
-def format_snapshot(snap: GameStateSnapshot) -> str:
+def format_snapshot(
+    snap: GameStateSnapshot, defcon: Optional[str] = None
+) -> str:
     island = snap.island_id or "Unknown"
     gt = f"{snap.game_time_sec:.1f}s" if snap.game_time_sec is not None else "--"
     weather_str = snap.weather.state if (snap.weather and snap.weather.state) else "--"
@@ -31,11 +37,29 @@ def format_snapshot(snap: GameStateSnapshot) -> str:
         if snap.park.shelters_open is True
         else ("CLOSED" if snap.park.shelters_open is False else "--")
     )
+    defcon_str = f" | {defcon}" if defcon else ""
+    stars_str = (
+        f" | Stars: {snap.ratings.island_stars:.2f}"
+        if (snap.ratings and snap.ratings.island_stars is not None)
+        else ""
+    )
     header = (
-        f"[seq={snap.seq} | island={island} | t={gt} | weather={weather_str} | shelters={shelter_str}] "
-        f"Cash: ${snap.park.cash:,.0f} | Dinosaurs: {len(snap.dinosaurs)}"
+        f"[seq={snap.seq} | island={island} | t={gt} | weather={weather_str} | shelters={shelter_str}{defcon_str}] "
+        f"Cash: ${snap.park.cash:,.0f}{stars_str} | Dinosaurs: {len(snap.dinosaurs)} | Buildings: {len(snap.buildings)}"
     )
     lines = ["=" * len(header), header, "-" * len(header)]
+    if snap.broken_fences:
+        lines.append(f"  [!] Broken fences/network elements: {len(snap.broken_fences)}")
+    if snap.sabotage and snap.sabotage.active:
+        lines.append("  [!] ACTIVE SABOTAGE DETECTED")
+    if snap.campaign is not None:
+        lines.append(
+            f"  Campaign: teams={snap.campaign.free_expedition_teams} "
+            f"extract_slots={snap.campaign.free_extraction_slots} "
+            f"junk={len(snap.campaign.junk_fossil_ids)} "
+            f"extractable={len(snap.campaign.extractable_fossil_ids)} "
+            f"carcasses={len(snap.campaign.dead_dino_ids)}"
+        )
     if not snap.dinosaurs:
         lines.append("  (No dinosaurs currently in park)")
     else:
@@ -76,21 +100,83 @@ def format_ack(ack: CommandAck) -> str:
     return "\n".join(parts)
 
 
+def run_probe_map(
+    watcher: LogStateWatcher,
+    dispatcher: CommandDispatcher,
+    step_m: float = 20.0,
+    timeout: float = 12.0,
+) -> None:
+    watcher.seek_to_end()
+    world = WorldModel()
+    item = CommandItem(
+        cmd_id=f"probe-map-{uuid.uuid4().hex[:6]}",
+        type="probe_buildable_map",
+        priority="high",
+        params={"step_m": step_m},
+    )
+    batch = dispatcher.send([item])
+    print(
+        f"[Jurassic-ai] Sent probe_buildable_map (step_m={step_m}, batch={batch.batch_id}), waiting for [JAI_MAP] chunks..."
+    )
+    deadline = time.monotonic() + timeout
+    ack_seen = False
+    while time.monotonic() < deadline:
+        res = watcher.poll_frames()
+        world.apply_poll_result(res)
+        for ack in res.acks:
+            if ack.batch_id == batch.batch_id:
+                print(format_ack(ack))
+                ack_seen = True
+        if world.buildable_map.is_complete:
+            bmap = world.buildable_map
+            counts = bmap.cell_counts()
+            print(
+                f"[Jurassic-ai] Received complete map_id={bmap.map_id} island={bmap.island_id} "
+                f"({len(bmap.rows)} rows x {bmap.cols or '?'} cols, step={bmap.step_m}m)"
+            )
+            print(
+                f"  Cells: buildable(.)={counts['buildable']} blocked(#)={counts['blocked']} outside(X)={counts['outside']}"
+            )
+            for row in bmap.rows[:24]:
+                print(f"  {row}")
+            if len(bmap.rows) > 24:
+                print(f"  ... ({len(bmap.rows) - 24} more rows)")
+            return
+        time.sleep(0.2)
+
+    if not ack_seen:
+        print(f"[Jurassic-ai] Timeout ({timeout}s) waiting for Ack and [JAI_MAP] chunks.")
+    else:
+        print(
+            f"[Jurassic-ai] Timeout ({timeout}s): received {len(world.buildable_map.chunks)}/{world.buildable_map.total_chunks} map chunks."
+        )
+
+
 def main() -> None:
     repo_root = Path(__file__).resolve().parent.parent
     default_mirror = repo_root / "runtime" / "state.json"
     default_cmd_file = repo_root / "runtime" / "command.json"
 
-    parser = argparse.ArgumentParser(description="Jurassic-ai Phase 1/2 Bridge & AI Copilot")
+    parser = argparse.ArgumentParser(description="Jurassic-ai Phase 4 Bridge & AI Copilot")
     parser.add_argument("--log-file", type=Path, default=DEFAULT_JWE_LOG)
     parser.add_argument("--command-file", type=Path, default=default_cmd_file)
     parser.add_argument("--interval", type=float, default=0.25)
     parser.add_argument("--once", action="store_true", help="Read latest snapshot once and exit")
-    parser.add_argument("--copilot", action="store_true", help="Enable Emergency Reflex FSM")
+    parser.add_argument(
+        "--copilot",
+        action="store_true",
+        help="Enable Phase 4 closed-loop AI Copilot (WorldModel + EmergencyFSM + TacticalExecutor + CampaignAutomation)",
+    )
     parser.add_argument("--ping", action="store_true", help="Send a ping command and wait for Ack")
     parser.add_argument("--cmd", type=str, default=None, help="Send a single command type and wait for Ack")
     parser.add_argument("--target", type=str, default=None, help="Optional target_id for --cmd")
-    parser.add_argument("--timeout", type=float, default=8.0, help="Ack wait timeout for --ping / --cmd")
+    parser.add_argument(
+        "--probe-map",
+        action="store_true",
+        help="Request buildable area map via probe_buildable_map and print summary",
+    )
+    parser.add_argument("--step-m", type=float, default=20.0, help="Grid sampling step (meters) for --probe-map")
+    parser.add_argument("--timeout", type=float, default=8.0, help="Ack wait timeout for --ping / --cmd / --probe-map")
     parser.add_argument("--plan", action="store_true", help="Generate optimal 5-star cohabitation & industrial layout plan")
     parser.add_argument("--budget", type=int, default=8_000_000, help="Budget for --plan")
     parser.add_argument("--target-rating", type=int, default=2200, help="Target dinosaur rating for --plan")
@@ -104,20 +190,26 @@ def main() -> None:
         )
         print("=== Top Species by ROI (Rating per $100k, Comfort <= 65%) ===")
         for sp, roi in rank_species_by_roi(max_comfort_threshold=0.65)[:8]:
-            print(f"  {sp.display_name:<20} Rating={sp.base_rating:<4} Cost=${sp.base_cost:>9,}  ROI={roi:5.1f}  Social={sp.social_min}-{sp.social_max} PopMax={sp.pop_max}")
+            print(
+                f"  {sp.display_name:<20} Rating={sp.base_rating:<4} Cost=${sp.base_cost:>9,}  ROI={roi:5.1f}  Social={sp.social_min}-{sp.social_max} PopMax={sp.pop_max}"
+            )
 
         print("\n=== Optimal Modular Cohabitation Plan ===")
         total_rating = sum(e.total_rating for e in enclosures)
         total_cost = sum(e.total_cost for e in enclosures)
         for e in enclosures:
             mix = ", ".join(f"{s} x{n}" for s, n in e.species_counts.items())
-            print(f"  {e.enclosure_id} [{e.theme}] Pop={e.total_population}/{e.max_allowed_population()} Rating={e.total_rating} Cost=${e.total_cost:,} -> {mix}")
+            print(
+                f"  {e.enclosure_id} [{e.theme}] Pop={e.total_population}/{e.max_allowed_population()} Rating={e.total_rating} Cost=${e.total_cost:,} -> {mix}"
+            )
         print(f"  TOTAL: {len(enclosures)} enclosures | Rating={total_rating} | Cost=${total_cost:,}")
 
         solver = IndustrialLayoutSolver()
         bp = solver.solve(enclosures)
         cmds = bp.to_commands()
-        print(f"\n=== Modular Industrial Park Layout ({len(bp.fences)} fence segments, {len(bp.buildings)} buildings, {len(cmds)} commands) ===")
+        print(
+            f"\n=== Modular Industrial Park Layout ({len(bp.fences)} fence segments, {len(bp.buildings)} buildings, {len(cmds)} commands) ==="
+        )
         print(bp.render_ascii())
         return
 
@@ -127,6 +219,15 @@ def main() -> None:
         poll_interval_sec=args.interval,
     )
     dispatcher = CommandDispatcher(args.command_file)
+
+    if args.probe_map:
+        run_probe_map(
+            watcher=watcher,
+            dispatcher=dispatcher,
+            step_m=args.step_m,
+            timeout=max(args.timeout, 12.0),
+        )
+        return
 
     if args.ping or args.cmd:
         cmd_type = "ping" if args.ping else args.cmd
@@ -152,25 +253,60 @@ def main() -> None:
         return
 
     if args.once:
-        snap = watcher.read_latest()
-        print(format_snapshot(snap) if snap else "[Jurassic-ai] No state frame found in log.")
+        world = WorldModel()
+        res = watcher.poll_frames()
+        world.apply_poll_result(res)
+        snap = world.to_snapshot()
+        print(
+            format_snapshot(snap, defcon=world.defcon)
+            if snap
+            else "[Jurassic-ai] No state frame found in log."
+        )
         return
 
+    world = WorldModel()
     fsm = EmergencyReflexFSM() if args.copilot else None
-    mode = "AI COPILOT (Emergency FSM ACTIVE)" if args.copilot else "MONITOR ONLY"
+    campaign_ctrl = CampaignAutomationController() if args.copilot else None
+    executor = TacticalExecutor(dispatcher=dispatcher, world_model=world) if args.copilot else None
+
+    mode = (
+        "PHASE 4 AI COPILOT (WorldModel + EmergencyFSM + TacticalExecutor + CampaignAutomation)"
+        if args.copilot
+        else "MONITOR ONLY"
+    )
     print(f"[Jurassic-ai] Mode: {mode} | Tailing {args.log_file} (Ctrl+C to stop)...")
 
-    def on_snapshot(snap: GameStateSnapshot) -> None:
-        print(format_snapshot(snap), flush=True)
-        if fsm is not None:
-            cmds = fsm.evaluate(snap)
-            if cmds:
-                batch = dispatcher.send(cmds)
-                names = ", ".join(f"{c.type}({c.params})" for c in cmds)
-                print(f"[Copilot] Dispatched batch={batch.batch_id}: {names}", flush=True)
-
     try:
-        watcher.watch(on_snapshot=on_snapshot, on_ack=lambda a: print(format_ack(a), flush=True))
+        while True:
+            res = watcher.poll_frames()
+            for ack in res.acks:
+                print(format_ack(ack), flush=True)
+                if executor is not None:
+                    executor.handle_ack(ack)
+
+            updated = world.apply_poll_result(res)
+            if updated:
+                snap = world.to_snapshot()
+                if snap is not None:
+                    watcher.mirror_snapshot(snap)
+                    print(format_snapshot(snap, defcon=world.defcon), flush=True)
+                    if fsm is not None and executor is not None:
+                        emergency_cmds = fsm.evaluate(snap)
+                        executor.enqueue_many(emergency_cmds)
+                    if campaign_ctrl is not None and executor is not None:
+                        campaign_cmds = campaign_ctrl.evaluate(world)
+                        executor.enqueue_many(campaign_cmds)
+
+            if executor is not None:
+                batch = executor.tick()
+                if batch is not None:
+                    names = ", ".join(f"{c.type}({c.params})" for c in batch.commands)
+                    print(
+                        f"[Copilot/{world.defcon}] Dispatched batch={batch.batch_id}: {names}",
+                        flush=True,
+                    )
+
+            time.sleep(args.interval)
     except KeyboardInterrupt:
         print("\n[Jurassic-ai] Stopped.")
 

@@ -30,6 +30,22 @@ Dev.AddLuaManagers = function(_fnAdd)
     end
 end
 
+-- Register read-only function hooks (ACSE Api_Require only invokes function hooks)
+Dev.AddLuaHooks = function(_fnAdd)
+    api.debug.Trace("[JurassicAI] Dev.AddLuaHooks() called")
+    local ok, err = global.pcall(function()
+        api.debug.RunShellCommand("ImportModule Managers.JurassicAIBuildProbe")
+        local BuildProbe = global.require("Managers.JurassicAIBuildProbe")
+        if BuildProbe and BuildProbe.RegisterHooks then
+            BuildProbe.RegisterHooks(_fnAdd)
+            api.debug.Trace("[JurassicAI] Registered JurassicAIBuildProbe function hooks")
+        end
+    end)
+    if not ok then
+        api.debug.Trace("[JurassicAI] Dev.AddLuaHooks error: " .. global.tostring(err))
+    end
+end
+
 Dev.tShellCommands = {}
 
 Dev.Init = function()

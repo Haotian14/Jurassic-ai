@@ -1,28 +1,60 @@
 -----------------------------------------------------------------------
 --  @file   Managers/JurassicAIBridge.lua
---  @brief  Jurassic-ai Phase 1 + Phase 2 in-game bridge (Eye + Hand).
+--  @brief  Jurassic-ai Phase 4 in-game bridge (Protocol v0.2.0 Eye + Hand).
 --
---  Outbound (Mod -> Python):
---    - Periodic state snapshots via api.debug.Trace("[JURASSIC_AI_STATE] " .. json)
---    - Command execution acks via api.debug.Trace("[JURASSIC_AI_ACK] " .. json)
+--  Outbound (Mod -> Python via api.debug.Trace):
+--    - [JAI_FAST]  <json> (1.0s): park, weather, sabotage, dinosaurs
+--    - [JAI_DELTA] <json> (2.0s): buildings (civileng status), broken_fences
+--    - [JAI_MACRO] <json> (5.0s): ratings, guests, power, reputation, campaign
+--    - [JAI_MAP]   <json> (on-demand, <3KB/line): chunked buildable grid mask
+--    - [JURASSIC_AI_ACK] <json> (immediate): command batch execution results
 --
 --  Inbound (Python -> Mod):
---    - Polls runtime/command.json via api.debug.ReadStringFromFile()
+--    - Polls runtime/command.json every 0.2s via api.debug.ReadStringFromFile()
 --
 --  All Cobra / JWE1 1.12.4 APIs verified from unpacked Content0/Main.ovl:
---    - tWorldAPIs.money:GetCash()
---    - tWorldAPIs.dinosaurs:GetDinosaurs(), GetSpeciesID(), GetSatisfactionLevels(),
---        IsDead(), IsDiseased(), GetDiseaseTypeString(), GetRealAge(), GetAllBehaviourTags()
---    - tWorldAPIs.building:SetAllVisitorSheltersPlayerOpened(bool),
+--    - tWorldAPIs.money: GetCash(), CanModifyCash()
+--    - tWorldAPIs.dinosaurs: GetDinosaurs(), GetDeadDinosaurs(false), GetSpeciesID(),
+--        GetSatisfactionLevels(), IsDead(), IsDiseased(), GetDiseaseTypeString(),
+--        GetRealAge(), GetAllBehaviourTags(), IsConscious()
+--    - tWorldAPIs.building: GetRealBuildings(), GetBuilding(id),
+--        SetAllVisitorSheltersPlayerOpened(bool),
 --        GetAllVisitorSheltersPlayerOpenedOrClosed(),
---        IsFoundationDamaged(id), IsFoundationPowered(id), IsFoundationUnderRepair(id),
 --        IsBuildingFeeder(id), GetBuildingFeederReserves(id)
---    - tWorldAPIs.VehicleAIDirector:FindAvailableACUHelicopter(), FindAvailableRangerCar(),
---        IsAnyHelicopterTranquillisingDinosaur(id)
---    - tWorldAPIs.VehicleTaskQueue:AppendTask(vehicleID, sTaskType, tParams)
---        Tasks: TranquilliseDinosaur({targetEntityID}), MedicateDinosaur({targetEntityID}),
---               RepairFoundation({targetEntityID}), ResupplyFeeder({feederEntityID})
---    - Interfaces.IStormManager:GetActiveStormCount(), GetStormCount()
+--    - tWorldAPIs.civileng: IsFoundationReal(id), IsFoundationDamaged(id),
+--        IsFoundationPowered(id), IsFoundationUnderRepair(id),
+--        IsFoundationOperational(id), IsSurging(id),
+--        GetConnections(), GetNetworkEntity("Wall"|"Power"),
+--        GetConnectionNetworkElementWidth(conn), GetConnectionBezierPositionXZ(conn, t),
+--        Utility_Electricity, GetTotalActualUtilityProduction(u),
+--        GetTotalDesiredUtilityProduction(u), GetPowerSurgeCount()
+--    - tWorldAPIs.park: GetMostRecentGuestEconomyTick(), GetGuestCapacity(),
+--        GetIslandID(), GetParkOrigin(), GetParkSize(), TestParkBoundary(vPos)
+--    - tWorldAPIs.worldgrid: IsCellInNonPlayableArea(vPos),
+--        IsCellBlocked(vPos, ObstructionGridType_LargeDino), IsCellReserved(vPos)
+--    - tWorldAPIs.gameterrain: GetTerrainHeight(vPos)
+--    - tWorldAPIs.Hatchery: FindHatcheryForBuildingEntityID(id),
+--        GetNumberOfHatchlingsReadyToRelease(id),
+--        GetFirstHatcheryWithAvailableSpace(), AddHatchlingByGenome(id, sGenome),
+--        ReleaseAllHatchlings(id)
+--    - tWorldAPIs.VehicleAIDirector: FindAvailableACUHelicopter(),
+--        FindAvailableRangerCar(), IsAnyHelicopterTranquillisingDinosaur(id),
+--        IsTransportRequestSubmitted(id), SubmitDinosaurTransportRequest(...)
+--    - tWorldAPIs.VehicleTaskQueue: AppendTask(vehicleID, sTaskType, tParams)
+--    - Interfaces.IStormManager: GetActiveStormCount(), GetStormCount()
+--    - Interfaces.ISabotageManager: HasActiveSabotages(), IsSabotageObjectTypeActive(sType)
+--    - Interfaces.IDigSiteManager: GetDigSiteData(sSiteID, true)
+--    - Interfaces.IExpeditionManager: GetExpeditionTeamAvailability(), StartExpedition(sSiteID)
+--    - Interfaces.IExpeditionData: IsFossilJunk(sFossilID), GetGenomeIDForFossil(sFossilID),
+--        GetExtractionCostForFossil(nQuality)
+--    - Interfaces.IFossilInventoryManager: GetFossil(nItemID), SellFossil(nItemID)
+--    - Interfaces.IFossilExtractionManager: GetCurrentAndMaxExtractions(),
+--        CanExtractFossil(nItemID, false), StartFossilExtraction(nItemID)
+--    - Interfaces.IResearchManager: CanBeginAnyResearch(), GetResearchTeamAvailability(),
+--        IsValidTech(nTechID), IsTechBeingResearched(nTechID), CouldResearchTech(nTechID),
+--        BeginResearch(nTechID)
+--    - Interfaces.IResearchData (api.game.GetEnvironment()): GetTech(nTechID, sMode, bJPEra, tCareer)
+--    - Database.GameDatabase: GetCurrentCareer(), GetGameModeForCareerID(), GetIslandTable()
 -----------------------------------------------------------------------
 local global   = _G
 local api      = global.api
@@ -34,7 +66,6 @@ local tonumber = global.tonumber
 local pcall    = global.pcall
 local string   = global.string
 local math     = global.math
-local table    = require("Common.tableplus")
 local Mutators = require("Environment.ModuleMutators")
 
 local JurassicAIBridge = module(..., Mutators.Manager())
@@ -42,9 +73,12 @@ local JurassicAIBridge = module(..., Mutators.Manager())
 local RUNTIME_DIR  = "C:\\Users\\Administrator\\Desktop\\Jurassic-ai\\runtime"
 local COMMAND_PATH = RUNTIME_DIR .. "\\command.json"
 
-local EXPORT_INTERVAL_SEC = 1.0
-local CMD_POLL_INTERVAL   = 0.5
-local SCHEMA_VERSION      = "0.1.0"
+local SCHEMA_VERSION      = "0.2.0"
+local FAST_INTERVAL_SEC   = 1.0
+local DELTA_INTERVAL_SEC  = 2.0
+local MACRO_INTERVAL_SEC  = 5.0
+local CMD_POLL_INTERVAL   = 0.2
+local MAX_MAP_CHUNK_BYTES = 2700
 
 -----------------------------------------------------------------------
 -- Minimal RFC-8259 JSON Encoder
@@ -122,7 +156,7 @@ local function _SkipWS(s, pos)
 end
 
 local function _DecodeString(s, pos)
-    pos = pos + 1 -- skip opening quote
+    pos = pos + 1
     local out = {}
     local len = #s
     while pos <= len do
@@ -246,6 +280,13 @@ local function _SafeCall(fn, ...)
     return nil, tostring(res)
 end
 
+local function _FinalizeArray(arr)
+    if #arr == 0 then
+        arr.__is_empty_array = true
+    end
+    return arr
+end
+
 local function _GetPerfMs()
     if api.time and api.time.GetPerformanceTimer and api.time.PerformanceTimeToMilliseconds then
         return math.floor(tonumber(_SafeCall(function()
@@ -255,40 +296,116 @@ local function _GetPerfMs()
     return 0
 end
 
+local function _TryRequire(sModule)
+    local ok, mod = pcall(global.require, sModule)
+    if ok then return mod end
+    return nil
+end
+
+local function _Vec3ToTable(v)
+    if not v then return nil end
+    return _SafeCall(function()
+        return {
+            x = tonumber((v.GetX and v:GetX()) or v.x) or 0,
+            y = tonumber((v.GetY and v:GetY()) or v.y) or 0,
+            z = tonumber((v.GetZ and v:GetZ()) or v.z) or 0,
+        }
+    end)
+end
+
+local function _GetTickValue(tTick, sKey)
+    if type(tTick) ~= "table" then return nil end
+    if type(tTick.output) == "table" and tTick.output[sKey] ~= nil then
+        return tonumber(tTick.output[sKey])
+    end
+    if type(tTick.intermediate) == "table" and tTick.intermediate[sKey] ~= nil then
+        return tonumber(tTick.intermediate[sKey])
+    end
+    if type(tTick.input) == "table" and tTick.input[sKey] ~= nil then
+        return tonumber(tTick.input[sKey])
+    end
+    return nil
+end
+
 -----------------------------------------------------------------------
 -- Manager Lifecycle
 -----------------------------------------------------------------------
-JurassicAIBridge.Init = function(self, _tProperties, _tEnvironment)
-    api.debug.Trace("[JurassicAI] JurassicAIBridge:Init()")
-    self._tEnvironment  = _tEnvironment
-    self._iStormManager = nil
+JurassicAIBridge._AcquireInterfaces = function(self, _tEnvironment)
     if _tEnvironment and _tEnvironment.RequireInterface then
         self._iStormManager = _SafeCall(function()
             return _tEnvironment:RequireInterface("Interfaces.IStormManager")
         end)
+        self._iSabotageManager = _SafeCall(function()
+            return _tEnvironment:RequireInterface("Interfaces.ISabotageManager")
+        end)
+        self._iDigSiteManager = _SafeCall(function()
+            return _tEnvironment:RequireInterface("Interfaces.IDigSiteManager")
+        end)
+        self._iExpeditionManager = _SafeCall(function()
+            return _tEnvironment:RequireInterface("Interfaces.IExpeditionManager")
+        end)
+        self._iExpeditionData = _SafeCall(function()
+            return _tEnvironment:RequireInterface("Interfaces.IExpeditionData")
+        end)
+        self._iFossilInventoryManager = _SafeCall(function()
+            return _tEnvironment:RequireInterface("Interfaces.IFossilInventoryManager")
+        end)
+        self._iFossilExtractionManager = _SafeCall(function()
+            return _tEnvironment:RequireInterface("Interfaces.IFossilExtractionManager")
+        end)
+        self._iResearchManager = _SafeCall(function()
+            return _tEnvironment:RequireInterface("Interfaces.IResearchManager")
+        end)
     end
-    self._nAccumExport  = 0.0
-    self._nAccumCmd     = 0.0
-    self._nGameTime     = 0.0
-    self._nSeq          = 0
-    self._bActive       = false
-    self._tWorldAPIs    = nil
-    self._sLastBatchId  = nil
-    self._sLastCmdRaw   = nil
+    self._iResearchData = _SafeCall(function()
+        local gameEnv = api.game and api.game.GetEnvironment and api.game.GetEnvironment()
+        if gameEnv and gameEnv.RequireInterface then
+            return gameEnv:RequireInterface("Interfaces.IResearchData")
+        end
+        return nil
+    end)
+    self._GameDatabase = _TryRequire("Database.GameDatabase")
+    self._Vector3      = _TryRequire("Vector3")
+end
+
+JurassicAIBridge.Init = function(self, _tProperties, _tEnvironment)
+    api.debug.Trace("[JurassicAI] JurassicAIBridge:Init() (Protocol v" .. SCHEMA_VERSION .. ")")
+    self._tEnvironment = _tEnvironment
+    self:_AcquireInterfaces(_tEnvironment)
+
+    self._nAccumFast   = 0.0
+    self._nAccumDelta  = 0.0
+    self._nAccumMacro  = 0.0
+    self._nAccumCmd    = 0.0
+    self._nGameTime    = 0.0
+    self._nFastSeq     = 0
+    self._nDeltaSeq    = 0
+    self._nMacroSeq    = 0
+    self._nMapSeq      = 0
+    self._bActive      = false
+    self._tWorldAPIs   = nil
+    self._sLastBatchId = nil
+    self._sLastCmdRaw  = nil
 end
 
 JurassicAIBridge.Activate = function(self)
     api.debug.Trace("[JurassicAI] JurassicAIBridge:Activate()")
-    self._tWorldAPIs   = _SafeCall(api.world.GetWorldAPIs)
-    self._bActive      = true
-    self._nAccumExport = EXPORT_INTERVAL_SEC
-    self._nAccumCmd    = CMD_POLL_INTERVAL
+    self._tWorldAPIs  = _SafeCall(api.world.GetWorldAPIs)
+    self._bActive     = true
+    self._nAccumFast  = FAST_INTERVAL_SEC
+    self._nAccumDelta = DELTA_INTERVAL_SEC
+    self._nAccumMacro = MACRO_INTERVAL_SEC
+    self._nAccumCmd   = CMD_POLL_INTERVAL
 
     global.JurassicAI_ForceExport = function()
-        self:_ExportState()
+        self:_ExportFast()
+        self:_ExportDelta()
+        self:_ExportMacro()
     end
 
-    pcall(function() self:_ExportState() end)
+    pcall(function() self:_ExportFast() end)
+    pcall(function() self:_ExportDelta() end)
+    pcall(function() self:_ExportMacro() end)
 end
 
 JurassicAIBridge.Deactivate = function(self)
@@ -299,18 +416,28 @@ end
 
 JurassicAIBridge.Shutdown = function(self)
     api.debug.Trace("[JurassicAI] JurassicAIBridge:Shutdown()")
-    self._bActive       = false
-    self._tWorldAPIs    = nil
-    self._iStormManager = nil
-    global.JurassicAI_ForceExport = nil
+    self._bActive                  = false
+    self._tWorldAPIs               = nil
+    self._iStormManager            = nil
+    self._iSabotageManager         = nil
+    self._iDigSiteManager          = nil
+    self._iExpeditionManager       = nil
+    self._iExpeditionData          = nil
+    self._iFossilInventoryManager  = nil
+    self._iFossilExtractionManager = nil
+    self._iResearchManager         = nil
+    self._iResearchData            = nil
+    global.JurassicAI_ForceExport  = nil
 end
 
 JurassicAIBridge.Advance = function(self, nDeltaTime)
     if not self._bActive then return end
     local dt = tonumber(nDeltaTime) or 0.0
-    self._nGameTime    = self._nGameTime + dt
-    self._nAccumExport = self._nAccumExport + dt
-    self._nAccumCmd    = self._nAccumCmd + dt
+    self._nGameTime   = self._nGameTime + dt
+    self._nAccumFast  = self._nAccumFast + dt
+    self._nAccumDelta = self._nAccumDelta + dt
+    self._nAccumMacro = self._nAccumMacro + dt
+    self._nAccumCmd   = self._nAccumCmd + dt
 
     if self._nAccumCmd >= CMD_POLL_INTERVAL then
         self._nAccumCmd = 0.0
@@ -320,30 +447,74 @@ JurassicAIBridge.Advance = function(self, nDeltaTime)
         end
     end
 
-    if self._nAccumExport >= EXPORT_INTERVAL_SEC then
-        self._nAccumExport = 0.0
-        local ok, err = pcall(function() self:_ExportState() end)
+    if self._nAccumFast >= FAST_INTERVAL_SEC then
+        self._nAccumFast = 0.0
+        local ok, err = pcall(function() self:_ExportFast() end)
         if not ok then
-            api.debug.Trace("[JurassicAI] ExportState error: " .. tostring(err))
+            api.debug.Trace("[JurassicAI] ExportFast error: " .. tostring(err))
+        end
+    end
+
+    if self._nAccumDelta >= DELTA_INTERVAL_SEC then
+        self._nAccumDelta = 0.0
+        local ok, err = pcall(function() self:_ExportDelta() end)
+        if not ok then
+            api.debug.Trace("[JurassicAI] ExportDelta error: " .. tostring(err))
+        end
+    end
+
+    if self._nAccumMacro >= MACRO_INTERVAL_SEC then
+        self._nAccumMacro = 0.0
+        local ok, err = pcall(function() self:_ExportMacro() end)
+        if not ok then
+            api.debug.Trace("[JurassicAI] ExportMacro error: " .. tostring(err))
         end
     end
 end
 
 -----------------------------------------------------------------------
--- State Reading Helpers (Eye)
+-- Shared Helpers (Eye)
 -----------------------------------------------------------------------
+JurassicAIBridge._EnsureWorldAPIs = function(self)
+    if not self._tWorldAPIs then
+        self._tWorldAPIs = _SafeCall(api.world.GetWorldAPIs)
+    end
+    return self._tWorldAPIs
+end
+
+JurassicAIBridge._GetCurrentCareer = function(self)
+    if not self._GameDatabase then
+        self._GameDatabase = _TryRequire("Database.GameDatabase")
+    end
+    if self._GameDatabase and self._GameDatabase.GetCurrentCareer then
+        return _SafeCall(function() return self._GameDatabase.GetCurrentCareer() end)
+    end
+    return nil
+end
+
+JurassicAIBridge._GetIslandID = function(self)
+    local apis = self:_EnsureWorldAPIs()
+    if apis and apis.park and apis.park.GetIslandID then
+        local sID = _SafeCall(function() return apis.park:GetIslandID() end)
+        if sID then return sID end
+    end
+    return _SafeCall(api.world.GetCurrent)
+end
+
 JurassicAIBridge._ReadEntityPosition = function(self, nEntityID)
     return _SafeCall(function()
-        if api.transform and api.transform.GetTransform then
-            local t = api.transform.GetTransform(nEntityID)
-            if t and t.GetPos then
-                local v = t:GetPos()
-                if v then
-                    return {
-                        x = tonumber(v:GetX() or v.x) or 0,
-                        y = tonumber(v:GetY() or v.y) or 0,
-                        z = tonumber(v:GetZ() or v.z) or 0,
-                    }
+        if api.transform then
+            if api.transform.HasTransform and api.transform.CalculateWorldPosition then
+                if api.transform.HasTransform(nEntityID) then
+                    local v = api.transform.CalculateWorldPosition(nEntityID)
+                    if v then return _Vec3ToTable(v) end
+                end
+            end
+            if api.transform.GetTransform then
+                local t = api.transform.GetTransform(nEntityID)
+                if t and t.GetPos then
+                    local v = t:GetPos()
+                    if v then return _Vec3ToTable(v) end
                 end
             end
         end
@@ -351,17 +522,31 @@ JurassicAIBridge._ReadEntityPosition = function(self, nEntityID)
     end)
 end
 
+JurassicAIBridge._IsVerifiedJunkFossil = function(self, tItem)
+    if type(tItem) ~= "table" or not tItem.sFossilID then return false end
+    if not self._iExpeditionData then return false end
+    local bIsJunk = _SafeCall(function()
+        return self._iExpeditionData:IsFossilJunk(tItem.sFossilID)
+    end)
+    local sGenome = _SafeCall(function()
+        return self._iExpeditionData:GetGenomeIDForFossil(tItem.sFossilID)
+    end)
+    return (bIsJunk == true) and (sGenome == nil)
+end
+
+-----------------------------------------------------------------------
+-- [JAI_FAST] Readers (1.0s)
+-----------------------------------------------------------------------
 JurassicAIBridge._ReadDinosaurs = function(self)
     local result = {}
-    if not self._tWorldAPIs or not self._tWorldAPIs.dinosaurs then
-        result.__is_empty_array = true
-        return result
+    local apis = self:_EnsureWorldAPIs()
+    if not apis or not apis.dinosaurs then
+        return _FinalizeArray(result)
     end
-    local dinoAPI = self._tWorldAPIs.dinosaurs
+    local dinoAPI = apis.dinosaurs
     local tDinoIDs = _SafeCall(function() return dinoAPI:GetDinosaurs() end)
     if type(tDinoIDs) ~= "table" or #tDinoIDs == 0 then
-        result.__is_empty_array = true
-        return result
+        return _FinalizeArray(result)
     end
 
     for _, nEntityID in ipairs(tDinoIDs) do
@@ -422,8 +607,7 @@ JurassicAIBridge._ReadDinosaurs = function(self)
         }
     end
 
-    if #result == 0 then result.__is_empty_array = true end
-    return result
+    return _FinalizeArray(result)
 end
 
 JurassicAIBridge._ReadWeather = function(self)
@@ -441,45 +625,493 @@ JurassicAIBridge._ReadWeather = function(self)
     }
 end
 
+JurassicAIBridge._ReadSabotage = function(self)
+    local bActive        = false
+    local bAllGatesOpen  = false
+    local bDinoPoisoning = false
+    local bPowerFailure  = false
+    if self._iSabotageManager then
+        bActive = _SafeCall(function() return self._iSabotageManager:HasActiveSabotages() end) == true
+        bAllGatesOpen = _SafeCall(function()
+            return self._iSabotageManager:IsSabotageObjectTypeActive("AllGatesOpen")
+        end) == true
+        bDinoPoisoning = _SafeCall(function()
+            return self._iSabotageManager:IsSabotageObjectTypeActive("DinosaurPoisoning")
+        end) == true
+        bPowerFailure = _SafeCall(function()
+            return self._iSabotageManager:IsSabotageObjectTypeActive("PowerFailure")
+        end) == true
+    end
+    return {
+        active         = bActive,
+        all_gates_open = bAllGatesOpen,
+        dino_poisoning = bDinoPoisoning,
+        power_failure  = bPowerFailure,
+    }
+end
+
 JurassicAIBridge._ReadSheltersOpen = function(self)
-    if not self._tWorldAPIs or not self._tWorldAPIs.building then
+    local apis = self:_EnsureWorldAPIs()
+    if not apis or not apis.building then
         return nil
     end
     local ok, bAllOpened, bAllClosed = pcall(function()
-        return self._tWorldAPIs.building:GetAllVisitorSheltersPlayerOpenedOrClosed()
+        return apis.building:GetAllVisitorSheltersPlayerOpenedOrClosed()
     end)
     if not ok then return nil end
-    -- When 0 shelters exist in the park, both flags can be true (vacuous truth)
     if bAllOpened and bAllClosed then return nil end
     return bAllOpened == true
 end
 
-JurassicAIBridge._ExportState = function(self)
-    if not self._tWorldAPIs then
-        self._tWorldAPIs = _SafeCall(api.world.GetWorldAPIs)
-    end
-    self._nSeq = self._nSeq + 1
+JurassicAIBridge._ExportFast = function(self)
+    local apis = self:_EnsureWorldAPIs()
+    self._nFastSeq = self._nFastSeq + 1
 
     local nCash = 0
-    if self._tWorldAPIs and self._tWorldAPIs.money then
-        nCash = tonumber(_SafeCall(function() return self._tWorldAPIs.money:GetCash() end)) or 0
+    if apis and apis.money then
+        nCash = tonumber(_SafeCall(function() return apis.money:GetCash() end)) or 0
     end
 
-    local tSnapshot = {
+    local tFast = {
         schema_version = SCHEMA_VERSION,
-        seq            = self._nSeq,
+        seq            = self._nFastSeq,
         timestamp_ms   = _GetPerfMs(),
         game_time_sec  = self._nGameTime,
-        island_id      = _SafeCall(api.world.GetCurrent),
+        island_id      = self:_GetIslandID(),
         park = {
             cash          = nCash,
             shelters_open = self:_ReadSheltersOpen(),
         },
         weather   = self:_ReadWeather(),
+        sabotage  = self:_ReadSabotage(),
         dinosaurs = self:_ReadDinosaurs(),
     }
 
-    api.debug.Trace("[JURASSIC_AI_STATE] " .. _EncodeJson(tSnapshot))
+    api.debug.Trace("[JAI_FAST] " .. _EncodeJson(tFast))
+end
+
+-----------------------------------------------------------------------
+-- [JAI_DELTA] Readers (2.0s)
+-----------------------------------------------------------------------
+JurassicAIBridge._ReadBuildings = function(self)
+    local result = {}
+    local apis = self:_EnsureWorldAPIs()
+    if not apis or not apis.building then
+        return _FinalizeArray(result)
+    end
+    local buildingAPI = apis.building
+    local civilEngAPI = apis.civileng
+    local hatcheryAPI = apis.Hatchery
+
+    local tBuildings = _SafeCall(function() return buildingAPI:GetRealBuildings() end)
+    if type(tBuildings) ~= "table" or #tBuildings == 0 then
+        return _FinalizeArray(result)
+    end
+
+    for _, nEntityID in ipairs(tBuildings) do
+        local sType = _SafeCall(function() return buildingAPI:GetBuilding(nEntityID) end) or "unknown"
+        local sName = _SafeCall(function()
+            if api.entity and api.entity.GetEntityName then
+                return api.entity.GetEntityName(nEntityID)
+            end
+            return nil
+        end)
+
+        -- Verified in docs/research/02_park_perception.md §2:
+        -- Foundation status methods live on tWorldAPIs.civileng, NOT building!
+        local bDamaged, bPowered, bUnderRepair, bOperational, bSurging = nil, nil, nil, nil, nil
+        if civilEngAPI then
+            bDamaged     = _SafeCall(function() return civilEngAPI:IsFoundationDamaged(nEntityID) end)
+            bPowered     = _SafeCall(function() return civilEngAPI:IsFoundationPowered(nEntityID) end)
+            bUnderRepair = _SafeCall(function() return civilEngAPI:IsFoundationUnderRepair(nEntityID) end)
+            bOperational = _SafeCall(function() return civilEngAPI:IsFoundationOperational(nEntityID) end)
+            bSurging     = _SafeCall(function() return civilEngAPI:IsSurging(nEntityID) end)
+        end
+
+        local bIsFeeder = _SafeCall(function() return buildingAPI:IsBuildingFeeder(nEntityID) end) == true
+        local nFeederReserves = nil
+        if bIsFeeder then
+            local okF, nCount, nSize = pcall(function()
+                return buildingAPI:GetBuildingFeederReserves(nEntityID)
+            end)
+            if okF and tonumber(nSize) and tonumber(nSize) > 0 then
+                nFeederReserves = (tonumber(nCount) or 0) / tonumber(nSize)
+            end
+        end
+
+        local bIsHatchery = false
+        local sHatcheryId = nil
+        local nReadyCount = nil
+        if hatcheryAPI and hatcheryAPI.FindHatcheryForBuildingEntityID then
+            local nHatcheryID = _SafeCall(function()
+                return hatcheryAPI:FindHatcheryForBuildingEntityID(nEntityID)
+            end)
+            if nHatcheryID ~= nil then
+                bIsHatchery = true
+                sHatcheryId = tostring(nHatcheryID)
+                nReadyCount = tonumber(_SafeCall(function()
+                    return hatcheryAPI:GetNumberOfHatchlingsReadyToRelease(nHatcheryID)
+                end)) or 0
+            end
+        end
+
+        result[#result + 1] = {
+            id                   = tostring(nEntityID),
+            type                 = tostring(sType),
+            name                 = sName,
+            is_damaged           = bDamaged,
+            is_powered           = bPowered,
+            is_under_repair      = bUnderRepair,
+            is_operational       = bOperational,
+            is_surging           = bSurging,
+            is_feeder            = bIsFeeder,
+            feeder_reserves      = nFeederReserves,
+            is_hatchery          = bIsHatchery,
+            hatchery_id          = sHatcheryId,
+            hatchery_ready_count = nReadyCount,
+            position             = self:_ReadEntityPosition(nEntityID),
+        }
+    end
+
+    return _FinalizeArray(result)
+end
+
+JurassicAIBridge._ReadBrokenFences = function(self)
+    local result = {}
+    local apis = self:_EnsureWorldAPIs()
+    if not apis or not apis.civileng then
+        return _FinalizeArray(result)
+    end
+    local civilEngAPI = apis.civileng
+    local terrainAPI  = apis.gameterrain
+    local Vector3     = self._Vector3
+
+    local wallNet  = _SafeCall(function() return civilEngAPI:GetNetworkEntity("Wall") end)
+    local powerNet = _SafeCall(function() return civilEngAPI:GetNetworkEntity("Power") end)
+    local tConns   = _SafeCall(function() return civilEngAPI:GetConnections() end)
+    if type(tConns) ~= "table" or #tConns == 0 then
+        return _FinalizeArray(result)
+    end
+
+    for _, conn in ipairs(tConns) do
+        local okNet, netEntity = pcall(function()
+            return civilEngAPI:GetConnectionNetworkElementWidth(conn)
+        end)
+        if okNet and (netEntity == wallNet or netEntity == powerNet) then
+            local bReal = _SafeCall(function() return civilEngAPI:IsFoundationReal(conn) end)
+            local bDmg  = _SafeCall(function() return civilEngAPI:IsFoundationDamaged(conn) end)
+            if bReal and bDmg then
+                local bUnderRepair = _SafeCall(function() return civilEngAPI:IsFoundationUnderRepair(conn) end)
+                local tPos = nil
+                local okPos, x, z = pcall(function()
+                    return civilEngAPI:GetConnectionBezierPositionXZ(conn, 0.5)
+                end)
+                if okPos and tonumber(x) and tonumber(z) then
+                    local y = 0
+                    if terrainAPI and Vector3 then
+                        y = tonumber(_SafeCall(function()
+                            return terrainAPI:GetTerrainHeight(Vector3:new(x, 0, z))
+                        end)) or 0
+                    end
+                    tPos = { x = tonumber(x), y = y, z = tonumber(z) }
+                end
+                result[#result + 1] = {
+                    id              = tostring(conn),
+                    network         = (netEntity == wallNet) and "Wall" or "Power",
+                    element_type    = "connection",
+                    is_under_repair = bUnderRepair,
+                    position        = tPos,
+                }
+            end
+        end
+    end
+
+    return _FinalizeArray(result)
+end
+
+JurassicAIBridge._ExportDelta = function(self)
+    self._nDeltaSeq = self._nDeltaSeq + 1
+    local tDelta = {
+        schema_version = SCHEMA_VERSION,
+        seq            = self._nDeltaSeq,
+        buildings      = self:_ReadBuildings(),
+        broken_fences  = self:_ReadBrokenFences(),
+    }
+    api.debug.Trace("[JAI_DELTA] " .. _EncodeJson(tDelta))
+end
+
+-----------------------------------------------------------------------
+-- [JAI_MACRO] Readers (5.0s)
+-----------------------------------------------------------------------
+JurassicAIBridge._ReadMacroData = function(self)
+    local apis = self:_EnsureWorldAPIs()
+
+    -- 1. Ratings & Guests from GetMostRecentGuestEconomyTick()
+    local tTick = nil
+    if apis and apis.park and apis.park.GetMostRecentGuestEconomyTick then
+        tTick = _SafeCall(function() return apis.park:GetMostRecentGuestEconomyTick() end)
+    end
+
+    local nIslandNorm = _GetTickValue(tTick, "islandRating")
+    local nDinoNorm   = _GetTickValue(tTick, "dinosaurRating")
+    local nVisNorm    = _GetTickValue(tTick, "visitorRating")
+
+    local tRatings = {
+        island_stars    = nIslandNorm and (nIslandNorm * 5.0) or nil,
+        dinosaur_stars  = nDinoNorm and (nDinoNorm * 5.0) or nil,
+        visitor_stars   = nVisNorm and (nVisNorm * 5.0) or nil,
+        dino_variety    = _GetTickValue(tTick, "dinosaurVarietyRating"),
+        dino_welfare    = _GetTickValue(tTick, "dinosaurWelfareRating"),
+        dino_visibility = _GetTickValue(tTick, "dinosaurVisibilityRating"),
+        safety          = _GetTickValue(tTick, "safetyRating"),
+        capacity        = _GetTickValue(tTick, "capacityRating"),
+        food            = _GetTickValue(tTick, "foodCoverage"),
+        drink           = _GetTickValue(tTick, "drinkCoverage"),
+        fun             = _GetTickValue(tTick, "funCoverage"),
+        shopping        = _GetTickValue(tTick, "shoppingCoverage"),
+        toilet          = _GetTickValue(tTick, "toiletCoverage"),
+        transport       = _GetTickValue(tTick, "transportCoverage"),
+    }
+
+    local nGuestCap = nil
+    if apis and apis.park and apis.park.GetGuestCapacity then
+        nGuestCap = tonumber(_SafeCall(function() return apis.park:GetGuestCapacity() end))
+    end
+    local tGuests = {
+        total    = _GetTickValue(tTick, "visitorCount"),
+        capacity = nGuestCap,
+    }
+
+    -- 2. Power totals from civileng
+    local nActualOut, nDesiredUse, nSurgeCount = nil, nil, nil
+    if apis and apis.civileng then
+        local ce = apis.civileng
+        local util = ce.Utility_Electricity
+        if util ~= nil then
+            nActualOut  = tonumber(_SafeCall(function() return ce:GetTotalActualUtilityProduction(util) end))
+            nDesiredUse = tonumber(_SafeCall(function() return ce:GetTotalDesiredUtilityProduction(util) end))
+        end
+        nSurgeCount = tonumber(_SafeCall(function() return ce:GetPowerSurgeCount() end))
+    end
+    local tPower = {
+        actual_output = nActualOut,
+        desired_usage = nDesiredUse,
+        surge_count   = nSurgeCount,
+    }
+
+    -- 3. Division Reputation from GameDatabase.GetIslandTable(sIslandID)
+    local tReputation = { ent = nil, sci = nil, sec = nil }
+    local sIslandID = self:_GetIslandID()
+    if self._GameDatabase and self._GameDatabase.GetIslandTable and sIslandID then
+        local tIslandTable = _SafeCall(function() return self._GameDatabase.GetIslandTable(sIslandID) end)
+        if tIslandTable and tIslandTable.GetIslandReputation then
+            local tRep = _SafeCall(function() return tIslandTable:GetIslandReputation() end)
+            if type(tRep) == "table" then
+                tReputation.ent = tonumber(tRep.ent)
+                tReputation.sci = tonumber(tRep.sci)
+                tReputation.sec = tonumber(tRep.sec)
+            end
+        end
+    end
+
+    -- 4. Campaign Systems (Expeditions, Fossils, Dead Dinos, Unlocked Islands)
+    local nFreeExpTeams = 0
+    if self._iExpeditionManager and self._iExpeditionManager.GetExpeditionTeamAvailability then
+        local okE, nAvail = pcall(function()
+            return self._iExpeditionManager:GetExpeditionTeamAvailability()
+        end)
+        if okE and tonumber(nAvail) then
+            nFreeExpTeams = math.max(0, math.floor(tonumber(nAvail)))
+        end
+    end
+
+    local nFreeExtractSlots = 0
+    if self._iFossilExtractionManager and self._iFossilExtractionManager.GetCurrentAndMaxExtractions then
+        local okX, nInProg, nMax = pcall(function()
+            return self._iFossilExtractionManager:GetCurrentAndMaxExtractions()
+        end)
+        if okX and tonumber(nInProg) and tonumber(nMax) then
+            nFreeExtractSlots = math.max(0, math.floor(tonumber(nMax) - tonumber(nInProg)))
+        end
+    end
+
+    local tJunkIds    = {}
+    local tExtractIds = {}
+    local tCareer     = self:_GetCurrentCareer()
+    if tCareer and tCareer.AccessFossilInventory then
+        local tInv = _SafeCall(function() return tCareer:AccessFossilInventory() end)
+        if type(tInv) == "table" and type(tInv.tItems) == "table" then
+            for nItemID, tItem in pairs(tInv.tItems) do
+                if self:_IsVerifiedJunkFossil(tItem) then
+                    tJunkIds[#tJunkIds + 1] = nItemID
+                elseif self._iFossilExtractionManager and self._iFossilExtractionManager.CanExtractFossil then
+                    local bCan = _SafeCall(function()
+                        return self._iFossilExtractionManager:CanExtractFossil(nItemID, false)
+                    end)
+                    if bCan == true then
+                        tExtractIds[#tExtractIds + 1] = nItemID
+                    end
+                end
+            end
+        end
+    end
+
+    local tDeadIds = {}
+    if apis and apis.dinosaurs and apis.dinosaurs.GetDeadDinosaurs then
+        local tDead = _SafeCall(function() return apis.dinosaurs:GetDeadDinosaurs(false) end)
+        if type(tDead) == "table" then
+            for _, nDeadID in ipairs(tDead) do
+                local bSubmitted = false
+                if apis.VehicleAIDirector and apis.VehicleAIDirector.IsTransportRequestSubmitted then
+                    bSubmitted = _SafeCall(function()
+                        return apis.VehicleAIDirector:IsTransportRequestSubmitted(nDeadID)
+                    end) == true
+                end
+                if not bSubmitted then
+                    tDeadIds[#tDeadIds + 1] = tostring(nDeadID)
+                end
+            end
+        end
+    end
+
+    local tUnlockedIslands = {}
+    if tCareer and tCareer.GetIslandIDs and tCareer.GetIslandUnlocked then
+        local tAllIslands = _SafeCall(function() return tCareer:GetIslandIDs() end)
+        if type(tAllIslands) == "table" then
+            for _, sID in pairs(tAllIslands) do
+                if type(sID) == "string" then
+                    local bUnl = _SafeCall(function() return tCareer:GetIslandUnlocked(sID) end)
+                    if bUnl == true then
+                        tUnlockedIslands[#tUnlockedIslands + 1] = sID
+                    end
+                end
+            end
+        end
+    end
+
+    local tCampaign = {
+        free_expedition_teams  = nFreeExpTeams,
+        free_extraction_slots  = nFreeExtractSlots,
+        junk_fossil_ids        = _FinalizeArray(tJunkIds),
+        extractable_fossil_ids = _FinalizeArray(tExtractIds),
+        dead_dino_ids          = _FinalizeArray(tDeadIds),
+        unlocked_islands       = _FinalizeArray(tUnlockedIslands),
+    }
+
+    return tRatings, tGuests, tPower, tReputation, tCampaign
+end
+
+JurassicAIBridge._ExportMacro = function(self)
+    self._nMacroSeq = self._nMacroSeq + 1
+    local tRatings, tGuests, tPower, tReputation, tCampaign = self:_ReadMacroData()
+    local tMacro = {
+        schema_version = SCHEMA_VERSION,
+        seq            = self._nMacroSeq,
+        ratings        = tRatings,
+        guests         = tGuests,
+        power          = tPower,
+        reputation     = tReputation,
+        campaign       = tCampaign,
+    }
+    api.debug.Trace("[JAI_MACRO] " .. _EncodeJson(tMacro))
+end
+
+-----------------------------------------------------------------------
+-- [JAI_MAP] On-Demand Buildable Grid Sampler (< 3KB per chunk line)
+-----------------------------------------------------------------------
+JurassicAIBridge._ProbeBuildableMap = function(self, nStepM)
+    local apis = self:_EnsureWorldAPIs()
+    local Vector3 = self._Vector3
+    if not apis or not apis.park or not apis.worldgrid or not Vector3 then
+        return "unsupported", "NO_MAP_APIS", "park, worldgrid, or Vector3 unavailable"
+    end
+
+    local step = math.max(8, math.min(100, math.floor(tonumber(nStepM) or 20)))
+    local vOrigin = _SafeCall(function() return apis.park:GetParkOrigin() end)
+    local vSize   = _SafeCall(function() return Vector3:new(apis.park:GetParkSize()) end)
+    local tOrigin = _Vec3ToTable(vOrigin)
+    local tSize   = _Vec3ToTable(vSize)
+    if not tOrigin or not tSize or tSize.x <= 0 or tSize.z <= 0 then
+        return "error", "INVALID_PARK_BOUNDS", "Could not read park origin/size"
+    end
+
+    local cols = math.max(1, math.floor(tSize.x / step))
+    local rows = math.max(1, math.floor(tSize.z / step))
+    local minX = tOrigin.x - (tSize.x * 0.5)
+    local minZ = tOrigin.z - (tSize.z * 0.5)
+
+    local parkAPI   = apis.park
+    local gridAPI   = apis.worldgrid
+    local blockType = gridAPI.ObstructionGridType_LargeDino
+
+    local allRows = {}
+    for r = 0, rows - 1 do
+        local z = minZ + (r + 0.5) * step
+        local chars = {}
+        for c = 0, cols - 1 do
+            local x = minX + (c + 0.5) * step
+            local vPos = Vector3:new(x, 0, z)
+            local bInside = _SafeCall(function() return parkAPI:TestParkBoundary(vPos) end) == true
+            local bNonPlayable = _SafeCall(function() return gridAPI:IsCellInNonPlayableArea(vPos) end) == true
+            if (not bInside) or bNonPlayable then
+                chars[c + 1] = "X"
+            else
+                local bBlocked = false
+                if blockType ~= nil then
+                    bBlocked = _SafeCall(function() return gridAPI:IsCellBlocked(vPos, blockType) end) == true
+                end
+                local bReserved = _SafeCall(function() return gridAPI:IsCellReserved(vPos) end) == true
+                chars[c + 1] = (bBlocked or bReserved) and "#" or "."
+            end
+        end
+        allRows[r + 1] = global.table.concat(chars)
+    end
+
+    -- Pack rows into chunks strictly under MAX_MAP_CHUNK_BYTES (< 3KB per Trace line)
+    local chunks = {}
+    local curRows = {}
+    local curRowStart = 0
+    local curBytes = 320 -- header overhead estimate
+    for idx = 1, #allRows do
+        local rowStr = allRows[idx]
+        local addBytes = #rowStr + 3 -- quotes + comma
+        if #curRows > 0 and (curBytes + addBytes) > MAX_MAP_CHUNK_BYTES then
+            chunks[#chunks + 1] = { row_start = curRowStart, row_data = curRows }
+            curRows = {}
+            curRowStart = idx - 1
+            curBytes = 320
+        end
+        curRows[#curRows + 1] = rowStr
+        curBytes = curBytes + addBytes
+    end
+    if #curRows > 0 then
+        chunks[#chunks + 1] = { row_start = curRowStart, row_data = curRows }
+    end
+
+    self._nMapSeq = self._nMapSeq + 1
+    local sMapId    = "m-" .. tostring(self._nMapSeq)
+    local sIslandId = self:_GetIslandID()
+    local nTotal    = #chunks
+
+    for i, ch in ipairs(chunks) do
+        local tChunk = {
+            schema_version = SCHEMA_VERSION,
+            map_id         = sMapId,
+            island_id      = sIslandId,
+            origin         = tOrigin,
+            size           = tSize,
+            step_m         = step,
+            cols           = cols,
+            rows           = rows,
+            chunk_index    = i - 1,
+            total_chunks   = nTotal,
+            row_start      = ch.row_start,
+            row_data       = _FinalizeArray(ch.row_data),
+        }
+        api.debug.Trace("[JAI_MAP] " .. _EncodeJson(tChunk))
+    end
+
+    return "ok", nil, "Streamed buildable map " .. sMapId .. " (" .. tostring(cols) .. "x" .. tostring(rows) .. ", " .. tostring(nTotal) .. " chunks)"
 end
 
 -----------------------------------------------------------------------
@@ -488,10 +1120,10 @@ end
 JurassicAIBridge._ExecuteCommand = function(self, cmd)
     local sType  = tostring(cmd.type or "")
     local params = (type(cmd.params) == "table") and cmd.params or {}
-    local apis   = self._tWorldAPIs
+    local apis   = self:_EnsureWorldAPIs()
 
     if sType == "ping" then
-        return "ok", nil, "pong from JWE1 (" .. tostring(_SafeCall(api.world.GetCurrent)) .. ")"
+        return "ok", nil, "pong from JWE1 (" .. tostring(self:_GetIslandID()) .. ")"
     end
 
     if not apis then
@@ -564,7 +1196,7 @@ JurassicAIBridge._ExecuteCommand = function(self, cmd)
         return "ok", nil, "Assigned Ranger " .. tostring(nCar) .. " -> " .. sTaskType .. "(" .. tostring(nTarget) .. ")"
     end
 
-    -- 4. Hatchery Incubate / Release (Phase 3, verified from components.hatchery.lua.bin)
+    -- 4. Hatchery Incubate / Release
     if sType == "hatchery_incubate" then
         local sGenome = tostring(params.genome_id or params.species_id or "")
         if #sGenome == 0 then return "rejected", "MISSING_GENOME", "Missing genome_id / species_id" end
@@ -599,12 +1231,284 @@ JurassicAIBridge._ExecuteCommand = function(self, cmd)
         return "ok", nil, "Triggered ReleaseAllHatchlings at hatchery " .. tostring(nHatchery)
     end
 
-    -- 5. Build / Fence Placement (Phase 3 exploration: safely reports civileng/building status until C++ transform args are calibrated)
+    -- 5. Build / Fence Placement (calibration pending live [JAI_BUILD_PROBE] capture)
     if sType == "build_place" or sType == "fence_place" then
         local hasBuilding = (apis.building ~= nil)
         local hasCivilEng = (apis.civileng ~= nil)
         return "unsupported", "BUILD_API_CALIBRATION_PENDING",
-            "Placement command received (building=" .. tostring(hasBuilding) .. ", civileng=" .. tostring(hasCivilEng) .. "); requires live BuildFoundation/BuildConnection C++ struct calibration"
+            "Placement command received (building=" .. tostring(hasBuilding) .. ", civileng=" .. tostring(hasCivilEng) .. "); awaiting live [JAI_BUILD_PROBE] calibration"
+    end
+
+    -- 6. Phase 4: Expedition Start (Assert-safe pre-validation)
+    if sType == "expedition_start" then
+        local sSiteID = tostring(params.site_id or "")
+        if #sSiteID == 0 then
+            return "rejected", "INVALID_SITE_ID", "Missing site_id"
+        end
+        if not self._iExpeditionManager or not self._iDigSiteManager or not apis.money then
+            return "unsupported", "NO_EXPEDITION_API", "ExpeditionManager, DigSiteManager, or money API unavailable"
+        end
+        local tDigSite = _SafeCall(function()
+            return self._iDigSiteManager:GetDigSiteData(sSiteID, true)
+        end)
+        if type(tDigSite) ~= "table" then
+            return "rejected", "SITE_NOT_FOUND", "Dig site not found: " .. sSiteID
+        end
+        if tDigSite.bLocked then
+            return "rejected", "SITE_LOCKED", "Dig site is locked: " .. sSiteID
+        end
+        if (tonumber(tDigSite.nTotalUnlockedFossilsRemaining) or 0) <= 0 then
+            return "rejected", "SITE_DEPLETED", "Dig site has no unlocked fossils remaining: " .. sSiteID
+        end
+        local tCareer = self:_GetCurrentCareer()
+        if tCareer and tCareer.AccessActiveExpeditions then
+            local tActive = _SafeCall(function() return tCareer:AccessActiveExpeditions() end)
+            if type(tActive) == "table" then
+                for _, exp in pairs(tActive) do
+                    if type(exp) == "table" and exp.sSiteID == sSiteID then
+                        return "rejected", "EXPEDITION_ALREADY_ACTIVE", "Expedition already active at " .. sSiteID
+                    end
+                end
+            end
+        end
+        local okTeams, nAvail = pcall(function()
+            return self._iExpeditionManager:GetExpeditionTeamAvailability()
+        end)
+        local nRequired = tonumber(tDigSite.nStaffRequired) or 1
+        if (not okTeams) or (tonumber(nAvail) or 0) < nRequired then
+            return "rejected", "NO_EXPEDITION_TEAM", "Insufficient expedition teams available"
+        end
+        local nCost = tonumber(tDigSite.nExpeditionCost) or 0
+        local bCanAfford = _SafeCall(function() return apis.money:CanModifyCash(-nCost) end) == true
+        if not bCanAfford then
+            return "rejected", "INSUFFICIENT_FUNDS", "Insufficient cash for expedition (cost=" .. tostring(nCost) .. ")"
+        end
+        local _, err = _SafeCall(function()
+            self._iExpeditionManager:StartExpedition(sSiteID)
+        end)
+        if err then return "error", "EXPEDITION_START_FAILED", err end
+        return "ok", nil, "Started expedition to " .. sSiteID
+    end
+
+    -- 7. Phase 4: Fossil Extract (Assert-safe pre-validation)
+    if sType == "fossil_extract" then
+        local nItemID = tonumber(params.item_id)
+        if not nItemID then
+            return "rejected", "INVALID_ITEM_ID", "Missing numeric item_id"
+        end
+        if not self._iFossilExtractionManager or not self._iFossilInventoryManager or not apis.money then
+            return "unsupported", "NO_FOSSIL_API", "FossilExtractionManager or FossilInventoryManager unavailable"
+        end
+        local tItem = _SafeCall(function()
+            return self._iFossilInventoryManager:GetFossil(nItemID)
+        end)
+        if type(tItem) ~= "table" then
+            return "rejected", "FOSSIL_NOT_FOUND", "Fossil item not found: " .. tostring(nItemID)
+        end
+        -- CRITICAL: Pass false for bAssertIfCant to avoid C++ assert
+        local bCanExtract = _SafeCall(function()
+            return self._iFossilExtractionManager:CanExtractFossil(nItemID, false)
+        end) == true
+        if not bCanExtract then
+            return "rejected", "CANNOT_EXTRACT_FOSSIL", "CanExtractFossil returned false for item " .. tostring(nItemID)
+        end
+        if self._iExpeditionData and self._iExpeditionData.GetExtractionCostForFossil and tItem.nQuality ~= nil then
+            local nCost = tonumber(_SafeCall(function()
+                return self._iExpeditionData:GetExtractionCostForFossil(tItem.nQuality)
+            end)) or 0
+            local nCash = tonumber(_SafeCall(function() return apis.money:GetCash() end)) or 0
+            if nCash < nCost then
+                return "rejected", "INSUFFICIENT_FUNDS", "Insufficient cash for fossil extraction (cost=" .. tostring(nCost) .. ")"
+            end
+        end
+        local _, err = _SafeCall(function()
+            self._iFossilExtractionManager:StartFossilExtraction(nItemID)
+        end)
+        if err then return "error", "FOSSIL_EXTRACT_FAILED", err end
+        return "ok", nil, "Started fossil extraction for item " .. tostring(nItemID)
+    end
+
+    -- 8. Phase 4: Fossil Sell Junk (STRICT: never sells DNA fossils!)
+    if sType == "fossil_sell_junk" then
+        if not self._iFossilInventoryManager or not self._iExpeditionData then
+            return "unsupported", "NO_FOSSIL_API", "FossilInventoryManager or ExpeditionData unavailable"
+        end
+        if params.item_id ~= nil then
+            local nItemID = tonumber(params.item_id)
+            if not nItemID then
+                return "rejected", "INVALID_ITEM_ID", "Invalid numeric item_id"
+            end
+            local tItem = _SafeCall(function()
+                return self._iFossilInventoryManager:GetFossil(nItemID)
+            end)
+            if type(tItem) ~= "table" then
+                return "rejected", "FOSSIL_NOT_FOUND", "Fossil item not found: " .. tostring(nItemID)
+            end
+            if not self:_IsVerifiedJunkFossil(tItem) then
+                return "rejected", "NOT_JUNK_FOSSIL", "Refusing to sell non-junk/DNA fossil item " .. tostring(nItemID)
+            end
+            local _, err = _SafeCall(function()
+                self._iFossilInventoryManager:SellFossil(nItemID)
+            end)
+            if err then return "error", "FOSSIL_SELL_FAILED", err end
+            return "ok", nil, "Sold junk fossil item " .. tostring(nItemID)
+        else
+            local tCareer = self:_GetCurrentCareer()
+            if not tCareer or not tCareer.AccessFossilInventory then
+                return "unsupported", "NO_CAREER_INVENTORY", "Career fossil inventory unavailable"
+            end
+            local tInv = _SafeCall(function() return tCareer:AccessFossilInventory() end)
+            if type(tInv) ~= "table" or type(tInv.tItems) ~= "table" then
+                return "ok", nil, "Sold 0 junk fossils (inventory empty)"
+            end
+            local toSell = {}
+            for nItemID, tItem in pairs(tInv.tItems) do
+                if self:_IsVerifiedJunkFossil(tItem) then
+                    toSell[#toSell + 1] = nItemID
+                end
+            end
+            local nSold = 0
+            for _, nItemID in ipairs(toSell) do
+                local _, err = _SafeCall(function()
+                    self._iFossilInventoryManager:SellFossil(nItemID)
+                end)
+                if not err then
+                    nSold = nSold + 1
+                end
+            end
+            return "ok", nil, "Sold " .. tostring(nSold) .. " junk fossil(s)"
+        end
+    end
+
+    -- 9. Phase 4: Research Start (Assert-safe pre-validation)
+    if sType == "research_start" then
+        local nTechID = tonumber(params.tech_id)
+        if not nTechID then
+            return "rejected", "INVALID_TECH_ID", "Missing numeric tech_id"
+        end
+        if not self._iResearchManager or not self._iResearchData or not apis.money then
+            return "unsupported", "NO_RESEARCH_API", "ResearchManager, ResearchData, or money API unavailable"
+        end
+        local okAny, bCanAny, sAnyErr = pcall(function()
+            return self._iResearchManager:CanBeginAnyResearch()
+        end)
+        if (not okAny) or (bCanAny ~= true) then
+            return "rejected", "CANNOT_BEGIN_RESEARCH", tostring(sAnyErr or "Research unavailable")
+        end
+        local okTeams, nAvail = pcall(function()
+            return self._iResearchManager:GetResearchTeamAvailability()
+        end)
+        if (not okTeams) or (tonumber(nAvail) or 0) <= 0 then
+            return "rejected", "NO_RESEARCH_TEAM", "No free research team slots"
+        end
+        local tCareer = self:_GetCurrentCareer()
+        if not tCareer then
+            return "error", "NO_CAREER", "Career table unavailable"
+        end
+        if _SafeCall(function() return tCareer:GetResearchCompleted(nTechID) end) == true then
+            return "rejected", "ALREADY_RESEARCHED", "Tech already completed: " .. tostring(nTechID)
+        end
+        if _SafeCall(function() return self._iResearchManager:IsTechBeingResearched(nTechID) end) == true then
+            return "rejected", "ALREADY_RESEARCHING", "Tech already in progress: " .. tostring(nTechID)
+        end
+        local bValid = _SafeCall(function() return self._iResearchManager:IsValidTech(nTechID) end) == true
+        local bCould = _SafeCall(function() return self._iResearchManager:CouldResearchTech(nTechID) end) == true
+        if (not bValid) or (not bCould) then
+            return "rejected", "TECH_LOCKED_OR_INVALID", "Tech locked or invalid: " .. tostring(nTechID)
+        end
+        local sGameMode = self._GameDatabase and self._GameDatabase.GetGameModeForCareerID and _SafeCall(function()
+            return self._GameDatabase.GetGameModeForCareerID(tCareer:GetCareerType())
+        end)
+        local bIsJPEra = _SafeCall(function() return tCareer:IsJPEra() end) == true
+        local tTechData = _SafeCall(function()
+            return self._iResearchData:GetTech(nTechID, sGameMode, bIsJPEra, tCareer)
+        end)
+        if type(tTechData) == "table" and tonumber(tTechData.nCost) then
+            local bCanAfford = _SafeCall(function()
+                return apis.money:CanModifyCash(-tonumber(tTechData.nCost))
+            end) == true
+            if not bCanAfford then
+                return "rejected", "INSUFFICIENT_FUNDS", "Insufficient cash for research tech " .. tostring(nTechID)
+            end
+        end
+        local _, err = _SafeCall(function()
+            self._iResearchManager:BeginResearch(nTechID)
+        end)
+        if err then return "error", "RESEARCH_START_FAILED", err end
+        return "ok", nil, "Started research for tech " .. tostring(nTechID)
+    end
+
+    -- 10. Phase 4: Dinosaur Carcass Removal
+    if sType == "dino_remove_carcass" then
+        local nTarget = tonumber(params.target_id)
+        if not nTarget then
+            return "rejected", "INVALID_TARGET", "Missing numeric target_id"
+        end
+        if not apis.dinosaurs or not apis.VehicleAIDirector then
+            return "unsupported", "NO_TRANSPORT_API", "dinosaurs or VehicleAIDirector unavailable"
+        end
+        local tDead = _SafeCall(function() return apis.dinosaurs:GetDeadDinosaurs(false) end)
+        local bIsDeadTarget = false
+        if type(tDead) == "table" then
+            for _, deadID in ipairs(tDead) do
+                if tonumber(deadID) == nTarget then
+                    bIsDeadTarget = true
+                    break
+                end
+            end
+        end
+        if not bIsDeadTarget then
+            return "rejected", "NOT_DEAD_DINO", "Entity is not in dead dinosaurs list: " .. tostring(nTarget)
+        end
+        if _SafeCall(function() return apis.VehicleAIDirector:IsTransportRequestSubmitted(nTarget) end) == true then
+            return "ok", nil, "Carcass removal already submitted for " .. tostring(nTarget)
+        end
+        local _, err = _SafeCall(function()
+            apis.VehicleAIDirector:SubmitDinosaurTransportRequest(nTarget, nil, nil, nil, nil, nil)
+        end)
+        if err then return "error", "CARCASS_REMOVE_FAILED", err end
+        return "ok", nil, "Submitted carcass removal transport for " .. tostring(nTarget)
+    end
+
+    -- 11. Phase 4: Dinosaur Transport (relocate sedated dinosaur to Vector3)
+    if sType == "dino_transport" then
+        local nTarget = tonumber(params.target_id)
+        if not nTarget then
+            return "rejected", "INVALID_TARGET", "Missing numeric target_id"
+        end
+        local dest = params.destination
+        if type(dest) ~= "table" or tonumber(dest.x) == nil or tonumber(dest.z) == nil then
+            return "rejected", "INVALID_DESTINATION", "Missing destination {x, y, z}"
+        end
+        if not apis.dinosaurs or not apis.VehicleAIDirector or not self._Vector3 then
+            return "unsupported", "NO_TRANSPORT_API", "dinosaurs, VehicleAIDirector, or Vector3 unavailable"
+        end
+        local bConscious = _SafeCall(function() return apis.dinosaurs:IsConscious(nTarget) end)
+        if bConscious == true then
+            return "rejected", "DINO_STILL_CONSCIOUS", "Dinosaur must be tranquillized before transport: " .. tostring(nTarget)
+        end
+        if _SafeCall(function() return apis.VehicleAIDirector:IsTransportRequestSubmitted(nTarget) end) == true then
+            return "ok", nil, "Transport already submitted for " .. tostring(nTarget)
+        end
+        local x = tonumber(dest.x)
+        local z = tonumber(dest.z)
+        local y = tonumber(dest.y)
+        if y == nil and apis.gameterrain then
+            y = tonumber(_SafeCall(function()
+                return apis.gameterrain:GetTerrainHeight(self._Vector3:new(x, 0, z))
+            end)) or 0
+        end
+        local vDest = self._Vector3:new(x, y or 0, z)
+        local _, err = _SafeCall(function()
+            apis.VehicleAIDirector:SubmitDinosaurTransportRequest(nTarget, nil, vDest, nil, nil, nil)
+        end)
+        if err then return "error", "TRANSPORT_FAILED", err end
+        return "ok", nil, "Submitted transport for " .. tostring(nTarget) .. " -> (" .. tostring(x) .. "," .. tostring(y or 0) .. "," .. tostring(z) .. ")"
+    end
+
+    -- 12. Phase 4: Probe Buildable Map (streams [JAI_MAP] chunks)
+    if sType == "probe_buildable_map" then
+        return self:_ProbeBuildableMap(params.step_m)
     end
 
     return "unsupported", "UNKNOWN_COMMAND", "Unsupported command type: " .. sType
@@ -640,7 +1544,7 @@ JurassicAIBridge._PollCommands = function(self)
             message    = msg,
         }
     end
-    if #results == 0 then results.__is_empty_array = true end
+    _FinalizeArray(results)
 
     local tAck = {
         schema_version  = SCHEMA_VERSION,

@@ -1,19 +1,29 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://jurassic-ai.local/protocol/v0.1.0/command.schema.json",
-  "title": "JurassicAI CommandBatch & Ack (v0.1.0-draft)",
+  "$id": "https://jurassic-ai.local/protocol/v0.2.0/command.schema.json",
+  "title": "JurassicAI CommandBatch & Ack (v0.2.0)",
   "description": "Structured command batch (AI -> Mod) and execution acknowledgement (Mod -> AI).",
   "oneOf": [
     { "$ref": "#/$defs/command_batch" },
     { "$ref": "#/$defs/command_ack" }
   ],
   "$defs": {
+    "vec3": {
+      "type": ["object", "null"],
+      "required": ["x", "y", "z"],
+      "additionalProperties": false,
+      "properties": {
+        "x": { "type": "number" },
+        "y": { "type": "number" },
+        "z": { "type": "number" }
+      }
+    },
     "command_batch": {
       "type": "object",
       "required": ["schema_version", "kind", "batch_id", "issued_at_ms", "commands"],
       "additionalProperties": false,
       "properties": {
-        "schema_version": { "type": "string", "const": "0.1.0" },
+        "schema_version": { "type": "string", "enum": ["0.1.0", "0.2.0"] },
         "kind": { "type": "string", "const": "command_batch" },
         "batch_id": {
           "type": "string",
@@ -26,6 +36,16 @@
           "minimum": 100,
           "default": 5000,
           "description": "Commands older than issued_at_ms + ttl_ms should be discarded."
+        },
+        "ref_fast_seq": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Optional clock-skew-immune fast sequence reference."
+        },
+        "max_seq_lag": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "description": "Optional maximum allowed fast_seq lag before expiring the batch."
         },
         "commands": {
           "type": "array",
@@ -53,9 +73,16 @@
             "hatchery_incubate",
             "hatchery_release",
             "build_place",
-            "fence_place"
+            "fence_place",
+            "expedition_start",
+            "fossil_extract",
+            "fossil_sell_junk",
+            "research_start",
+            "dino_remove_carcass",
+            "dino_transport",
+            "probe_buildable_map"
           ],
-          "description": "Phase 2 implements emergency commands (shelter/acu/ranger); Phase 3 explores hatchery/build."
+          "description": "Supported Phase 2/3/4 command types."
         },
         "priority": {
           "type": "string",
@@ -63,16 +90,16 @@
         },
         "params": {
           "type": "object",
-          "description": "Action-specific parameters (e.g. target_id, destination vec3, species_id)."
+          "description": "Action-specific parameters (e.g. target_id, destination vec3, site_id, item_id, tech_id, step_m)."
         }
       }
     },
     "command_ack": {
       "type": "object",
       "required": ["schema_version", "kind", "batch_id", "processed_at_ms", "results"],
-      "additionalProperties": false,
+      "additionalProperties": true,
       "properties": {
-        "schema_version": { "type": "string", "const": "0.1.0" },
+        "schema_version": { "type": "string", "enum": ["0.1.0", "0.2.0"] },
         "kind": { "type": "string", "const": "command_ack" },
         "batch_id": { "type": "string", "minLength": 1 },
         "processed_at_ms": { "type": "integer", "minimum": 0 },
@@ -81,7 +108,7 @@
           "items": {
             "type": "object",
             "required": ["cmd_id", "status"],
-            "additionalProperties": false,
+            "additionalProperties": true,
             "properties": {
               "cmd_id": { "type": "string", "minLength": 1 },
               "status": {
@@ -89,7 +116,9 @@
                 "enum": ["ok", "rejected", "unsupported", "expired", "error"]
               },
               "error_code": { "type": ["string", "null"] },
-              "message": { "type": ["string", "null"] }
+              "message": { "type": ["string", "null"] },
+              "entity_id": { "type": ["string", "integer", "null"] },
+              "actual_pos": { "$ref": "#/$defs/vec3" }
             }
           }
         }

@@ -32,7 +32,8 @@ class EmergencyReflexFSM:
         self._storm_opened_shelters: bool = False
 
     def _ready(self, key: str, cooldown_sec: float, now: float) -> bool:
-        return (now - self._cooldowns.get(key, 0.0)) >= cooldown_sec
+        last = self._cooldowns.get(key)
+        return last is None or (now - last) >= cooldown_sec
 
     def _mark(self, key: str, now: float) -> None:
         self._cooldowns[key] = now
@@ -138,6 +139,21 @@ class EmergencyReflexFSM:
                             type="ranger_resupply_feeder",
                             priority="normal",
                             params={"target_id": b.id},
+                        )
+                    )
+                    self._mark(key, now)
+
+        # 6. Broken Fence / Power Network Element Reflex (Ranger Repair)
+        for fence in snap.broken_fences:
+            if not fence.is_under_repair:
+                key = f"repair-fence:{fence.id}"
+                if self._ready(key, self.vehicle_target_cooldown_sec, now):
+                    commands.append(
+                        CommandItem(
+                            cmd_id=self._cmd_id("ranger-repair-fence"),
+                            type="ranger_repair",
+                            priority="high",
+                            params={"target_id": fence.id},
                         )
                     )
                     self._mark(key, now)
