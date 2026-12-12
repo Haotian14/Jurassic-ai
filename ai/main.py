@@ -1,4 +1,4 @@
-"""Jurassic-ai CLI: live monitor, Phase 4 AI Copilot, map probe, command tester, and 5-star planner."""
+"""Jurassic-ai CLI: live monitor, Phase 4 Copilot, Phase 5 Autonomous 5-Star Brain, & live builder."""
 
 from __future__ import annotations
 
@@ -16,7 +16,16 @@ from .campaign.automation import CampaignAutomationController
 from .emergency.fsm import EmergencyReflexFSM
 from .layout.solver import IndustrialLayoutSolver
 from .optimizer.planner import plan_cohabitation_park, rank_species_by_roi
+from .strategic.optimizer import StrategicOptimizer
 from .tactical.executor import TacticalExecutor
+
+
+def parse_xz(value: str) -> tuple[float, float]:
+    """Parse an 'x,z' coordinate string into a (float, float) tuple."""
+    parts = [p.strip() for p in value.split(",")]
+    if len(parts) != 2:
+        raise ValueError(f"Expected 'x,z' coordinate pair, got: {value!r}")
+    return float(parts[0]), float(parts[1])
 
 
 def _fmt_pct(val: float | None) -> str:
@@ -152,12 +161,34 @@ def run_probe_map(
         )
 
 
-def main() -> None:
-    repo_root = Path(__file__).resolve().parent.parent
-    default_mirror = repo_root / "runtime" / "state.json"
-    default_cmd_file = repo_root / "runtime" / "command.json"
+def send_and_wait_ack(
+    watcher: LogStateWatcher,
+    dispatcher: CommandDispatcher,
+    item: CommandItem,
+    timeout: float = 8.0,
+) -> Optional[CommandAck]:
+    """Send a single CommandItem and block until its matching CommandAck arrives or times out."""
+    watcher.seek_to_end()
+    batch = dispatcher.send([item])
+    print(f"[Jurassic-ai] Sent {item.type} (batch={batch.batch_id}), waiting for Ack...")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        _, acks = watcher.poll()
+        for ack in acks:
+            if ack.batch_id == batch.batch_id:
+                print(format_ack(ack))
+                return ack
+        time.sleep(0.2)
+    print(f"[Jurassic-ai] Timeout ({timeout}s) waiting for Ack.")
+    return None
 
-    parser = argparse.ArgumentParser(description="Jurassic-ai Phase 4 Bridge & AI Copilot")
+
+def build_arg_parser(default_cmd_file: Optional[Path] = None) -> argparse.ArgumentParser:
+    if default_cmd_file is None:
+        repo_root = Path(__file__).resolve().parent.parent
+        default_cmd_file = repo_root / "runtime" / "command.json"
+
+    parser = argparse.ArgumentParser(description="Jurassic-ai Phase 5 Bridge, Builder & Autonomous Brain")
     parser.add_argument("--log-file", type=Path, default=DEFAULT_JWE_LOG)
     parser.add_argument("--command-file", type=Path, default=default_cmd_file)
     parser.add_argument("--interval", type=float, default=0.25)
@@ -167,19 +198,77 @@ def main() -> None:
         action="store_true",
         help="Enable Phase 4 closed-loop AI Copilot (WorldModel + EmergencyFSM + TacticalExecutor + CampaignAutomation)",
     )
+    parser.add_argument(
+        "--autonomous",
+        action="store_true",
+        help="Enable Phase 5 Full Autonomous mode (Emergency + Tactical Jitter + Campaign + Layer 3 StrategicOptimizer + auto map probe)",
+    )
     parser.add_argument("--ping", action="store_true", help="Send a ping command and wait for Ack")
     parser.add_argument("--cmd", type=str, default=None, help="Send a single command type and wait for Ack")
     parser.add_argument("--target", type=str, default=None, help="Optional target_id for --cmd")
+    parser.add_argument(
+        "--build",
+        type=str,
+        default=None,
+        metavar="BUILDING_TYPE",
+        help="Send a live build_place command for BUILDING_TYPE (requires --pos x,z)",
+    )
+    parser.add_argument(
+        "--pos",
+        type=str,
+        default=None,
+        metavar="X,Z",
+        help="Target world coordinate 'x,z' for --build",
+    )
+    parser.add_argument(
+        "--rot",
+        type=float,
+        default=0.0,
+        metavar="DEG",
+        help="Rotation in degrees for --build (default: 0.0)",
+    )
+    parser.add_argument(
+        "--fence",
+        type=str,
+        default=None,
+        metavar="FENCE_TYPE",
+        help="Send a live fence_place command for FENCE_TYPE (requires --from x1,z1 --to x2,z2)",
+    )
+    parser.add_argument(
+        "--from",
+        dest="fence_from",
+        type=str,
+        default=None,
+        metavar="X1,Z1",
+        help="Start world coordinate 'x1,z1' for --fence",
+    )
+    parser.add_argument(
+        "--to",
+        dest="fence_to",
+        type=str,
+        default=None,
+        metavar="X2,Z2",
+        help="End world coordinate 'x2,z2' for --fence",
+    )
     parser.add_argument(
         "--probe-map",
         action="store_true",
         help="Request buildable area map via probe_buildable_map and print summary",
     )
-    parser.add_argument("--step-m", type=float, default=20.0, help="Grid sampling step (meters) for --probe-map")
-    parser.add_argument("--timeout", type=float, default=8.0, help="Ack wait timeout for --ping / --cmd / --probe-map")
+    parser.add_argument("--step-m", type=float, default=20.0, help="Grid sampling step (meters) for --probe-map / --autonomous")
+    parser.add_argument("--timeout", type=float, default=8.0, help="Ack wait timeout for --ping / --cmd / --build / --fence / --probe-map")
     parser.add_argument("--plan", action="store_true", help="Generate optimal 5-star cohabitation & industrial layout plan")
     parser.add_argument("--budget", type=int, default=8_000_000, help="Budget for --plan")
     parser.add_argument("--target-rating", type=int, default=2200, help="Target dinosaur rating for --plan")
+    return parser
+
+
+def main() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    default_mirror = repo_root / "runtime" / "state.json"
+    default_cmd_file = repo_root / "runtime" / "command.json"
+
+    parser = build_arg_parser(default_cmd_file=default_cmd_file)
     args = parser.parse_args()
 
     if args.plan:
@@ -229,27 +318,54 @@ def main() -> None:
         )
         return
 
+    if args.build:
+        if not args.pos:
+            parser.error("--build requires --pos <x,z>")
+        bx, bz = parse_xz(args.pos)
+        item = CommandItem(
+            cmd_id=f"cli-build-{uuid.uuid4().hex[:6]}",
+            type="build_place",
+            priority="high",
+            params={
+                "building_type": args.build,
+                "position": {"x": bx, "y": 0.0, "z": bz},
+                "rotation_deg": float(args.rot),
+                "flatten": True,
+            },
+        )
+        send_and_wait_ack(watcher, dispatcher, item, timeout=args.timeout)
+        return
+
+    if args.fence:
+        if not args.fence_from or not args.fence_to:
+            parser.error("--fence requires --from <x1,z1> and --to <x2,z2>")
+        x1, z1 = parse_xz(args.fence_from)
+        x2, z2 = parse_xz(args.fence_to)
+        item = CommandItem(
+            cmd_id=f"cli-fence-{uuid.uuid4().hex[:6]}",
+            type="fence_place",
+            priority="high",
+            params={
+                "network": "Wall",
+                "fence_type": args.fence,
+                "element_type": args.fence,
+                "start": {"x": x1, "z": z1},
+                "end": {"x": x2, "z": z2},
+            },
+        )
+        send_and_wait_ack(watcher, dispatcher, item, timeout=args.timeout)
+        return
+
     if args.ping or args.cmd:
         cmd_type = "ping" if args.ping else args.cmd
         params = {"target_id": args.target} if args.target else {}
-        watcher.seek_to_end()
         item = CommandItem(
             cmd_id=f"cli-{uuid.uuid4().hex[:6]}",
             type=cmd_type,  # type: ignore[arg-type]
             priority="high",
             params=params,
         )
-        batch = dispatcher.send([item])
-        print(f"[Jurassic-ai] Sent {cmd_type} (batch={batch.batch_id}), waiting for Ack...")
-        deadline = time.monotonic() + args.timeout
-        while time.monotonic() < deadline:
-            _, acks = watcher.poll()
-            for ack in acks:
-                if ack.batch_id == batch.batch_id:
-                    print(format_ack(ack))
-                    return
-            time.sleep(0.2)
-        print(f"[Jurassic-ai] Timeout ({args.timeout}s) waiting for Ack.")
+        send_and_wait_ack(watcher, dispatcher, item, timeout=args.timeout)
         return
 
     if args.once:
@@ -264,16 +380,29 @@ def main() -> None:
         )
         return
 
+    active_ai = bool(args.copilot or args.autonomous)
     world = WorldModel()
-    fsm = EmergencyReflexFSM() if args.copilot else None
-    campaign_ctrl = CampaignAutomationController() if args.copilot else None
-    executor = TacticalExecutor(dispatcher=dispatcher, world_model=world) if args.copilot else None
+    fsm = EmergencyReflexFSM() if active_ai else None
+    campaign_ctrl = CampaignAutomationController() if active_ai else None
+    strategic_opt = StrategicOptimizer() if args.autonomous else None
+    executor = TacticalExecutor(dispatcher=dispatcher, world_model=world) if active_ai else None
 
-    mode = (
-        "PHASE 4 AI COPILOT (WorldModel + EmergencyFSM + TacticalExecutor + CampaignAutomation)"
-        if args.copilot
-        else "MONITOR ONLY"
-    )
+    if args.autonomous and executor is not None:
+        executor.enqueue(
+            CommandItem(
+                cmd_id=f"startup-map-{uuid.uuid4().hex[:6]}",
+                type="probe_buildable_map",
+                priority="high",
+                params={"step_m": args.step_m},
+            )
+        )
+
+    if args.autonomous:
+        mode = "PHASE 5 AUTONOMOUS (Emergency + Tactical Jitter + Campaign + Layer 3 StrategicOptimizer)"
+    elif args.copilot:
+        mode = "PHASE 4 AI COPILOT (WorldModel + EmergencyFSM + TacticalExecutor + CampaignAutomation)"
+    else:
+        mode = "MONITOR ONLY"
     print(f"[Jurassic-ai] Mode: {mode} | Tailing {args.log_file} (Ctrl+C to stop)...")
 
     try:
@@ -296,13 +425,17 @@ def main() -> None:
                     if campaign_ctrl is not None and executor is not None:
                         campaign_cmds = campaign_ctrl.evaluate(world)
                         executor.enqueue_many(campaign_cmds)
+                    if strategic_opt is not None and executor is not None:
+                        strategic_cmds = strategic_opt.evaluate(world)
+                        executor.enqueue_many(strategic_cmds)
 
             if executor is not None:
                 batch = executor.tick()
                 if batch is not None:
                     names = ", ".join(f"{c.type}({c.params})" for c in batch.commands)
+                    tag = "Autonomous" if args.autonomous else "Copilot"
                     print(
-                        f"[Copilot/{world.defcon}] Dispatched batch={batch.batch_id}: {names}",
+                        f"[{tag}/{world.defcon}] Dispatched batch={batch.batch_id}: {names}",
                         flush=True,
                     )
 

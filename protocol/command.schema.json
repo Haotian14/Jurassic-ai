@@ -74,6 +74,8 @@
             "hatchery_release",
             "build_place",
             "fence_place",
+            "network_place",
+            "terrain_brush",
             "expedition_start",
             "fossil_extract",
             "fossil_sell_junk",
@@ -82,7 +84,7 @@
             "dino_transport",
             "probe_buildable_map"
           ],
-          "description": "Supported Phase 2/3/4 command types."
+          "description": "Supported Phase 2/3/4/5 command types."
         },
         "priority": {
           "type": "string",

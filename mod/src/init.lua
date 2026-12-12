@@ -21,6 +21,11 @@ Dev.tLuaManagers = {
 
 Dev.AddLuaManagers = function(_fnAdd)
     api.debug.Trace("[JurassicAI] Dev.AddLuaManagers() called")
+    -- Import non-manager helper modules before ParkEnvironment managers initialize
+    global.pcall(function()
+        api.debug.Trace("[JurassicAI] Importing module: Managers.JurassicAIBuilder")
+        api.debug.RunShellCommand("ImportModule Managers.JurassicAIBuilder")
+    end)
     for sEnvName, tManagers in pairs(Dev.tLuaManagers) do
         for sManagerName, _ in pairs(tManagers) do
             api.debug.Trace("[JurassicAI] Importing module: " .. sManagerName)

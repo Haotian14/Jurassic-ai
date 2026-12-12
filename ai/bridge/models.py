@@ -101,6 +101,7 @@ class BuildingState(BaseModel):
     health: Optional[float] = None
     feeder_reserves: Optional[float] = None
     is_hatchery: Optional[bool] = None
+    hatchery_id: Optional[str] = None
     hatchery_ready_count: Optional[int] = None
     position: Optional[Vec3] = None
 
@@ -108,6 +109,11 @@ class BuildingState(BaseModel):
     @classmethod
     def _v_id(cls, v: Any) -> Any:
         return _coerce_str_id(v)
+
+    @field_validator("hatchery_id", mode="before")
+    @classmethod
+    def _v_hatchery_id(cls, v: Any) -> Any:
+        return _coerce_str_id(v) if v is not None else None
 
 
 class BrokenFenceState(BaseModel):
@@ -317,6 +323,8 @@ CommandType = Literal[
     "hatchery_release",
     "build_place",
     "fence_place",
+    "network_place",
+    "terrain_brush",
     "expedition_start",
     "fossil_extract",
     "fossil_sell_junk",

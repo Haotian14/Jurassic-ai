@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import uuid
 from dataclasses import dataclass, field
+from typing import Any, Iterator, Optional, Sequence
 
 from ..bridge.models import CommandItem
+from ..bridge.world_model import BuildableMap
 from ..optimizer.planner import EnclosurePlan
 
 
@@ -13,6 +16,10 @@ from ..optimizer.planner import EnclosurePlan
 class Vec2:
     x: float
     z: float
+
+    def __iter__(self) -> Iterator[float]:
+        yield self.x
+        yield self.z
 
 
 @dataclass
@@ -49,7 +56,9 @@ class IndustrialParkBlueprint:
                     type="fence_place",
                     priority="low",
                     params={
+                        "network": "Wall",
                         "fence_type": seg.fence_type,
+                        "element_type": seg.fence_type,
                         "start": {"x": seg.start.x, "y": 0.0, "z": seg.start.z},
                         "end": {"x": seg.end.x, "y": 0.0, "z": seg.end.z},
                     },
@@ -66,6 +75,7 @@ class IndustrialParkBlueprint:
                         "label": b.label,
                         "position": {"x": b.position.x, "y": 0.0, "z": b.position.z},
                         "rotation_deg": b.rotation_deg,
+                        "flatten": True,
                     },
                 )
             )
@@ -205,3 +215,131 @@ class IndustrialLayoutSolver:
                 )
 
         return bp
+
+
+def _extract_xz(obj: Any) -> Optional[tuple[float, float]]:
+    """Extract (x, z) coordinates from a BuildingState, PlacedBuilding, Vec2, Vec3, dict, or tuple."""
+    if obj is None:
+        return None
+    if isinstance(obj, Vec2):
+        return (float(obj.x), float(obj.z))
+    if isinstance(obj, (tuple, list)) and len(obj) >= 2:
+        return (float(obj[0]), float(obj[1]))
+    if isinstance(obj, dict):
+        pos = obj.get("position")
+        if isinstance(pos, dict) and "x" in pos and "z" in pos:
+            return (float(pos["x"]), float(pos["z"]))
+        if "x" in obj and "z" in obj:
+            return (float(obj["x"]), float(obj["z"]))
+        return None
+    pos = getattr(obj, "position", None)
+    if pos is not None and hasattr(pos, "x") and hasattr(pos, "z"):
+        return (float(pos.x), float(pos.z))
+    if hasattr(obj, "x") and hasattr(obj, "z"):
+        return (float(obj.x), float(obj.z))
+    return None
+
+
+def find_buildable_site(
+    buildable_map: BuildableMap,
+    preferred_xz: tuple[float, float] | Vec2 = (0.0, 0.0),
+    min_clearance_m: float = 20.0,
+    existing_buildings: Optional[Sequence[Any]] = None,
+) -> Optional[Vec2]:
+    """Query a live BuildableMap to find the nearest valid (x, z) buildable site.
+
+    Selects a '.' (buildable) cell inside the playable island boundary that maintains
+    at least ``min_clearance_m`` distance from '#' blocked cells, 'X' outside cells,
+    and all ``existing_buildings``, minimizing Euclidean distance to ``preferred_xz``.
+    """
+    rows = buildable_map.rows
+    if not rows:
+        return None
+
+    step = float(buildable_map.step_m or 20.0)
+    if step <= 0.0:
+        step = 20.0
+
+    origin_x = float(buildable_map.origin.x) if buildable_map.origin is not None else 0.0
+    origin_z = float(buildable_map.origin.z) if buildable_map.origin is not None else 0.0
+    if (
+        buildable_map.size is not None
+        and buildable_map.size.x > 0.0
+        and buildable_map.size.z > 0.0
+    ):
+        min_x = origin_x - (float(buildable_map.size.x) * 0.5)
+        min_z = origin_z - (float(buildable_map.size.z) * 0.5)
+    else:
+        min_x = origin_x
+        min_z = origin_z
+
+    pref = _extract_xz(preferred_xz) or (0.0, 0.0)
+    pref_x, pref_z = pref
+
+    existing_pts: list[tuple[float, float]] = []
+    if existing_buildings:
+        for b in existing_buildings:
+            pt = _extract_xz(b)
+            if pt is not None:
+                existing_pts.append(pt)
+
+    clearance = max(0.0, float(min_clearance_m))
+    cell_radius = int(math.ceil(clearance / step)) if clearance > 0.0 else 0
+    num_rows = len(rows)
+
+    best_site: Optional[Vec2] = None
+    best_dist_sq: float = float("inf")
+
+    for r in range(num_rows):
+        row_str = rows[r]
+        num_cols = len(row_str)
+        wz = min_z + (r + 0.5) * step
+        for c in range(num_cols):
+            if row_str[c] != ".":
+                continue
+
+            wx = min_x + (c + 0.5) * step
+
+            # Early prune if already farther than best found so far
+            dx_pref = wx - pref_x
+            dz_pref = wz - pref_z
+            dist_sq = dx_pref * dx_pref + dz_pref * dz_pref
+            if dist_sq >= best_dist_sq:
+                continue
+
+            # Check clearance against nearby '#' blocked or 'X' outside cells
+            if cell_radius > 0:
+                r_lo = max(0, r - cell_radius)
+                r_hi = min(num_rows - 1, r + cell_radius)
+                blocked_nearby = False
+                for nr in range(r_lo, r_hi + 1):
+                    nrow = rows[nr]
+                    c_lo = max(0, c - cell_radius)
+                    c_hi = min(len(nrow) - 1, c + cell_radius)
+                    dz_cell = (nr - r) * step
+                    for nc in range(c_lo, c_hi + 1):
+                        if nrow[nc] == ".":
+                            continue
+                        dx_cell = (nc - c) * step
+                        if math.hypot(dx_cell, dz_cell) < clearance:
+                            blocked_nearby = True
+                            break
+                    if blocked_nearby:
+                        break
+                if blocked_nearby:
+                    continue
+
+            # Check clearance against existing buildings
+            if clearance > 0.0 and existing_pts:
+                too_close = False
+                for ex, ez in existing_pts:
+                    if math.hypot(wx - ex, wz - ez) < clearance:
+                        too_close = True
+                        break
+                if too_close:
+                    continue
+
+            best_dist_sq = dist_sq
+            best_site = Vec2(round(wx, 2), round(wz, 2))
+
+    return best_site

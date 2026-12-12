@@ -19,7 +19,37 @@ PRIORITY_RANK: dict[CommandPriority, int] = {
 }
 
 VEHICLE_BUSY_ERRORS = frozenset({"NO_ACU_AVAILABLE", "NO_RANGER_AVAILABLE"})
+SPATIAL_RETRY_ERRORS = frozenset(
+    {
+        "OBSTRUCTED",
+        "CANT_FLATTEN_TERRAIN",
+        "IN_WATER",
+        "OUTSIDE_PLAYABLE_AREA",
+        "AREA_UNSAFE",
+    }
+)
+COST_BACKOFF_ERRORS = frozenset({"TOO_EXPENSIVE", "INSUFFICIENT_FUNDS"})
+TRANSIENT_BUSY_ERRORS = frozenset({"PREVIEW_TIMEOUT", "UNDO_BUSY"})
+BACKOFF_ONLY_ERRORS = VEHICLE_BUSY_ERRORS | COST_BACKOFF_ERRORS | TRANSIENT_BUSY_ERRORS
+
 DEFAULT_BACKOFF_SCHEDULE: tuple[float, ...] = (3.0, 6.0, 12.0)
+
+# 12 deterministic spiral (dx, dz, drot_deg) candidates:
+# rotation tweaks at r=0 first, then expanding spiral rings (r=4m, 8m, 14m).
+SPIRAL_JITTER_CANDIDATES: tuple[tuple[float, float, float], ...] = (
+    (0.0, 0.0, 90.0),
+    (0.0, 0.0, 180.0),
+    (4.0, 0.0, 0.0),
+    (0.0, 4.0, 0.0),
+    (-4.0, 0.0, 0.0),
+    (0.0, -4.0, 0.0),
+    (5.66, 5.66, 45.0),
+    (-5.66, 5.66, 135.0),
+    (-5.66, -5.66, 225.0),
+    (5.66, -5.66, 315.0),
+    (14.0, 0.0, 0.0),
+    (0.0, 14.0, 90.0),
+)
 
 
 @dataclass
@@ -55,6 +85,8 @@ class TacticalExecutor:
         preempt_after_sec: float = 0.0,
         backoff_schedule: tuple[float, ...] = DEFAULT_BACKOFF_SCHEDULE,
         max_vehicle_retries: int = 5,
+        jitter_delay_sec: float = 0.5,
+        spiral_jitter_candidates: tuple[tuple[float, float, float], ...] = SPIRAL_JITTER_CANDIDATES,
     ) -> None:
         self.dispatcher = dispatcher
         self.world_model = world_model
@@ -63,24 +95,35 @@ class TacticalExecutor:
         self.preempt_after_sec = preempt_after_sec
         self.backoff_schedule = backoff_schedule
         self.max_vehicle_retries = max_vehicle_retries
+        self.jitter_delay_sec = jitter_delay_sec
+        self.spiral_jitter_candidates = spiral_jitter_candidates
 
         self._queue: list[QueuedCommand] = []
         self._in_flight: Optional[InFlightBatch] = None
         self._circuit_broken: set[str] = set()
         self._retry_counts: dict[str, int] = {}
+        self._jitter_counts: dict[str, int] = {}
+        self._jitter_bases: dict[str, tuple[float, float, float, float]] = {}
 
         # Diagnostics counters
         self.dispatched_batches: int = 0
         self.preemption_count: int = 0
         self.timeout_count: int = 0
+        self.jitter_retry_count: int = 0
+        self.jitter_exhausted_count: int = 0
 
     @staticmethod
     def _default_dedup_key(item: CommandItem) -> str:
         target = (
             item.params.get("target_id")
+            or item.params.get("hatchery_id")
             or item.params.get("item_id")
             or item.params.get("site_id")
             or item.params.get("tech_id")
+            or item.params.get("building_type")
+            or item.params.get("element_type")
+            or item.params.get("fence_type")
+            or item.params.get("brush_type")
             or ""
         )
         return f"{item.type}:{target}"
@@ -176,6 +219,8 @@ class TacticalExecutor:
 
             if res.status == "ok":
                 self._retry_counts.pop(dkey, None)
+                self._jitter_counts.pop(dkey, None)
+                self._jitter_bases.pop(dkey, None)
                 if self.world_model is not None and entry.cash_reservation_key:
                     self.world_model.release_cash(entry.cash_reservation_key)
                 continue
@@ -186,13 +231,66 @@ class TacticalExecutor:
 
             if res.status == "unsupported":
                 self._circuit_broken.add(item.type)
+                self._retry_counts.pop(dkey, None)
+                self._jitter_counts.pop(dkey, None)
+                self._jitter_bases.pop(dkey, None)
                 # Purge any queued commands of this unsupported type
                 self._queue = [q for q in self._queue if q.item.type != item.type]
                 continue
 
+            # Spiral terrain jitter solver for build_place spatial placement rejections
+            if (
+                item.type == "build_place"
+                and res.status == "rejected"
+                and res.error_code in SPATIAL_RETRY_ERRORS
+            ):
+                jitter_idx = self._jitter_counts.get(dkey, 0)
+                if dkey not in self._jitter_bases:
+                    pos = item.params.get("position") or {}
+                    self._jitter_bases[dkey] = (
+                        float(pos.get("x", 0.0)),
+                        float(pos.get("y", 0.0)),
+                        float(pos.get("z", 0.0)),
+                        float(item.params.get("rotation_deg", 0.0)),
+                    )
+
+                if jitter_idx < len(self.spiral_jitter_candidates):
+                    x0, y0, z0, rot0 = self._jitter_bases[dkey]
+                    dx, dz, drot = self.spiral_jitter_candidates[jitter_idx]
+                    new_params = dict(item.params)
+                    new_params["position"] = {
+                        "x": round(x0 + dx, 2),
+                        "y": y0,
+                        "z": round(z0 + dz, 2),
+                    }
+                    new_params["rotation_deg"] = round((rot0 + drot) % 360.0, 2)
+                    self._jitter_counts[dkey] = jitter_idx + 1
+                    self.jitter_retry_count += 1
+                    jitter_item = item.model_copy(
+                        update={
+                            "cmd_id": f"{item.cmd_id}-j{jitter_idx + 1}-{uuid.uuid4().hex[:4]}",
+                            "params": new_params,
+                        }
+                    )
+                    self._queue.append(
+                        QueuedCommand(
+                            item=jitter_item,
+                            enqueued_at=now,
+                            ready_at=now + max(0.0, self.jitter_delay_sec),
+                            attempts=entry.attempts + 1,
+                            dedup_key=dkey,
+                            cash_reservation_key=entry.cash_reservation_key,
+                        )
+                    )
+                else:
+                    self._jitter_counts.pop(dkey, None)
+                    self._jitter_bases.pop(dkey, None)
+                    self.jitter_exhausted_count += 1
+                continue
+
             if (
                 res.status == "rejected"
-                and res.error_code in VEHICLE_BUSY_ERRORS
+                and res.error_code in BACKOFF_ONLY_ERRORS
             ):
                 retry_idx = self._retry_counts.get(dkey, 0)
                 if retry_idx < self.max_vehicle_retries:

@@ -364,8 +364,9 @@ JurassicAIBridge._AcquireInterfaces = function(self, _tEnvironment)
         end
         return nil
     end)
-    self._GameDatabase = _TryRequire("Database.GameDatabase")
-    self._Vector3      = _TryRequire("Vector3")
+    self._GameDatabase  = _TryRequire("Database.GameDatabase")
+    self._Vector3       = _TryRequire("Vector3")
+    self._BuilderModule = _TryRequire("Managers.JurassicAIBuilder")
 end
 
 JurassicAIBridge.Init = function(self, _tProperties, _tEnvironment)
@@ -373,19 +374,21 @@ JurassicAIBridge.Init = function(self, _tProperties, _tEnvironment)
     self._tEnvironment = _tEnvironment
     self:_AcquireInterfaces(_tEnvironment)
 
-    self._nAccumFast   = 0.0
-    self._nAccumDelta  = 0.0
-    self._nAccumMacro  = 0.0
-    self._nAccumCmd    = 0.0
-    self._nGameTime    = 0.0
-    self._nFastSeq     = 0
-    self._nDeltaSeq    = 0
-    self._nMacroSeq    = 0
-    self._nMapSeq      = 0
-    self._bActive      = false
-    self._tWorldAPIs   = nil
-    self._sLastBatchId = nil
-    self._sLastCmdRaw  = nil
+    self._nAccumFast     = 0.0
+    self._nAccumDelta    = 0.0
+    self._nAccumMacro    = 0.0
+    self._nAccumCmd      = 0.0
+    self._nGameTime      = 0.0
+    self._nFastSeq       = 0
+    self._nDeltaSeq      = 0
+    self._nMacroSeq      = 0
+    self._nMapSeq        = 0
+    self._bActive        = false
+    self._tWorldAPIs     = nil
+    self._sLastBatchId   = nil
+    self._sLastCmdRaw    = nil
+    self._pendingBatches = {}
+    self._builder        = (self._BuilderModule and self._BuilderModule.New) and self._BuilderModule.New() or nil
 end
 
 JurassicAIBridge.Activate = function(self)
@@ -411,12 +414,22 @@ end
 JurassicAIBridge.Deactivate = function(self)
     api.debug.Trace("[JurassicAI] JurassicAIBridge:Deactivate()")
     self._bActive = false
+    if self._builder and self._builder.Shutdown then
+        pcall(function() self._builder:Shutdown(self._tWorldAPIs) end)
+    end
+    self._pendingBatches = {}
     global.JurassicAI_ForceExport = nil
 end
 
 JurassicAIBridge.Shutdown = function(self)
     api.debug.Trace("[JurassicAI] JurassicAIBridge:Shutdown()")
     self._bActive                  = false
+    if self._builder and self._builder.Shutdown then
+        pcall(function() self._builder:Shutdown(self._tWorldAPIs) end)
+    end
+    self._builder                  = nil
+    self._BuilderModule            = nil
+    self._pendingBatches           = {}
     self._tWorldAPIs               = nil
     self._iStormManager            = nil
     self._iSabotageManager         = nil
@@ -438,6 +451,17 @@ JurassicAIBridge.Advance = function(self, nDeltaTime)
     self._nAccumDelta = self._nAccumDelta + dt
     self._nAccumMacro = self._nAccumMacro + dt
     self._nAccumCmd   = self._nAccumCmd + dt
+
+    if self._builder and self._builder:IsBusy() then
+        local okB, errB = pcall(function()
+            self._builder:Advance(dt, self:_EnsureWorldAPIs(), function(sBatchId, sCmdId, status, errCode, msg)
+                self:_OnBuilderJobComplete(sBatchId, sCmdId, status, errCode, msg)
+            end)
+        end)
+        if not okB then
+            api.debug.Trace("[JurassicAI] Builder Advance error: " .. tostring(errB))
+        end
+    end
 
     if self._nAccumCmd >= CMD_POLL_INTERVAL then
         self._nAccumCmd = 0.0
@@ -1231,12 +1255,9 @@ JurassicAIBridge._ExecuteCommand = function(self, cmd)
         return "ok", nil, "Triggered ReleaseAllHatchlings at hatchery " .. tostring(nHatchery)
     end
 
-    -- 5. Build / Fence Placement (calibration pending live [JAI_BUILD_PROBE] capture)
-    if sType == "build_place" or sType == "fence_place" then
-        local hasBuilding = (apis.building ~= nil)
-        local hasCivilEng = (apis.civileng ~= nil)
-        return "unsupported", "BUILD_API_CALIBRATION_PENDING",
-            "Placement command received (building=" .. tostring(hasBuilding) .. ", civileng=" .. tostring(hasCivilEng) .. "); awaiting live [JAI_BUILD_PROBE] calibration"
+    -- 5. Phase 5: Async Builder commands are dispatched via JurassicAIBuilder in _PollCommands
+    if sType == "build_place" or sType == "fence_place" or sType == "network_place" or sType == "terrain_brush" then
+        return "unsupported", "NO_BUILDER_MODULE", "Managers.JurassicAIBuilder unavailable for async command: " .. sType
     end
 
     -- 6. Phase 4: Expedition Start (Assert-safe pre-validation)
@@ -1514,6 +1535,38 @@ JurassicAIBridge._ExecuteCommand = function(self, cmd)
     return "unsupported", "UNKNOWN_COMMAND", "Unsupported command type: " .. sType
 end
 
+JurassicAIBridge._EmitAck = function(self, sBatchId, results)
+    _FinalizeArray(results)
+    local tAck = {
+        schema_version  = SCHEMA_VERSION,
+        kind            = "command_ack",
+        batch_id        = sBatchId,
+        processed_at_ms = _GetPerfMs(),
+        results         = results,
+    }
+    api.debug.Trace("[JURASSIC_AI_ACK] " .. _EncodeJson(tAck))
+end
+
+JurassicAIBridge._OnBuilderJobComplete = function(self, sBatchId, sCmdId, status, errCode, msg)
+    local entry = {
+        cmd_id     = tostring(sCmdId or "unknown"),
+        status     = status,
+        error_code = errCode,
+        message    = msg,
+    }
+    local pending = self._pendingBatches and self._pendingBatches[sBatchId]
+    if pending then
+        pending.results[#pending.results + 1] = entry
+        pending.remaining = pending.remaining - 1
+        if pending.remaining <= 0 then
+            self._pendingBatches[sBatchId] = nil
+            self:_EmitAck(sBatchId, pending.results)
+        end
+    else
+        self:_EmitAck(sBatchId, { entry })
+    end
+end
+
 JurassicAIBridge._PollCommands = function(self)
     local sRaw = _SafeCall(function() return api.debug.ReadStringFromFile(COMMAND_PATH) end)
     if type(sRaw) ~= "string" or #sRaw == 0 or sRaw == self._sLastCmdRaw then
@@ -1532,28 +1585,42 @@ JurassicAIBridge._PollCommands = function(self)
     end
     self._sLastBatchId = sBatchId
 
+    if not self._BuilderModule then
+        self._BuilderModule = _TryRequire("Managers.JurassicAIBuilder")
+        if self._BuilderModule and self._BuilderModule.New and not self._builder then
+            self._builder = self._BuilderModule.New()
+        end
+    end
+
     local results = {}
+    local nAsyncCount = 0
     local tCommands = (type(tBatch.commands) == "table") and tBatch.commands or {}
     for _, cmd in ipairs(tCommands) do
         local sCmdId = tostring(cmd.cmd_id or "unknown")
-        local status, errCode, msg = self:_ExecuteCommand(cmd)
-        results[#results + 1] = {
-            cmd_id     = sCmdId,
-            status     = status,
-            error_code = errCode,
-            message    = msg,
+        local sType  = tostring(cmd.type or "")
+        if self._BuilderModule and self._BuilderModule.IsAsyncCommand and self._BuilderModule.IsAsyncCommand(sType) and self._builder then
+            self._builder:Enqueue(sBatchId, sCmdId, sType, cmd.params)
+            nAsyncCount = nAsyncCount + 1
+        else
+            local status, errCode, msg = self:_ExecuteCommand(cmd)
+            results[#results + 1] = {
+                cmd_id     = sCmdId,
+                status     = status,
+                error_code = errCode,
+                message    = msg,
+            }
+        end
+    end
+
+    if nAsyncCount == 0 then
+        self:_EmitAck(sBatchId, results)
+    else
+        self._pendingBatches[sBatchId] = {
+            batch_id  = sBatchId,
+            remaining = nAsyncCount,
+            results   = results,
         }
     end
-    _FinalizeArray(results)
-
-    local tAck = {
-        schema_version  = SCHEMA_VERSION,
-        kind            = "command_ack",
-        batch_id        = sBatchId,
-        processed_at_ms = _GetPerfMs(),
-        results         = results,
-    }
-    api.debug.Trace("[JURASSIC_AI_ACK] " .. _EncodeJson(tAck))
 end
 
 Mutators.VerifyManagerModule(JurassicAIBridge)
