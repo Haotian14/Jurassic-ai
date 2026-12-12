@@ -356,6 +356,20 @@ JurassicAIBridge._AcquireInterfaces = function(self, _tEnvironment)
         self._iResearchManager = _SafeCall(function()
             return _tEnvironment:RequireInterface("Interfaces.IResearchManager")
         end)
+        self._iMissionManager = _SafeCall(function()
+            return _tEnvironment:RequireInterface("Interfaces.IMissionManager")
+        end)
+        self._iIslandSwitchManager = _SafeCall(function()
+            return _tEnvironment:RequireInterface("Interfaces.IIslandSwitchManager")
+        end)
+        self._iParkSystemsDisableManager = _SafeCall(function()
+            return _tEnvironment:RequireInterface("Interfaces.IParkSystemsDisableManager")
+        end)
+    end
+    if _tEnvironment and _tEnvironment.RequireManager then
+        self._mMissionManager = _SafeCall(function()
+            return _tEnvironment:RequireManager("Managers.MissionManager")
+        end)
     end
     self._iResearchData = _SafeCall(function()
         local gameEnv = api.game and api.game.GetEnvironment and api.game.GetEnvironment()
@@ -440,6 +454,10 @@ JurassicAIBridge.Shutdown = function(self)
     self._iFossilExtractionManager = nil
     self._iResearchManager         = nil
     self._iResearchData            = nil
+    self._iMissionManager          = nil
+    self._mMissionManager          = nil
+    self._iIslandSwitchManager     = nil
+    self._iParkSystemsDisableManager = nil
     global.JurassicAI_ForceExport  = nil
 end
 
@@ -1013,6 +1031,49 @@ JurassicAIBridge._ReadMacroData = function(self)
         end
     end
 
+    local tOfferedContracts   = {}
+    local tActiveContracts    = {}
+    local tCompletedContracts = {}
+    if self._mMissionManager and self._iMissionManager and sIslandID then
+        local tIslandMissions = _SafeCall(function()
+            return self._mMissionManager.tMissions and self._mMissionManager.tMissions[sIslandID]
+        end)
+        if type(tIslandMissions) == "table" then
+            for sMissionID, tMission in pairs(tIslandMissions) do
+                if type(tMission) == "table" and tMission.tTemplateConfig ~= nil then
+                    local sState = _SafeCall(function()
+                        return self._iMissionManager:GetMissionState(sIslandID, sMissionID)
+                    end)
+                    if sState == "offered" or sState == "active" or sState == "complete" then
+                        local sDiv = nil
+                        if type(tMission.tTemplateConfig) == "table" and tMission.tTemplateConfig.division then
+                            sDiv = tostring(tMission.tTemplateConfig.division)
+                        elseif self._GameDatabase and self._GameDatabase.GetMissionData then
+                            local tCfg = _SafeCall(function()
+                                return self._GameDatabase.GetMissionData(sIslandID, sMissionID)
+                            end)
+                            if type(tCfg) == "table" and tCfg.division then
+                                sDiv = tostring(tCfg.division)
+                            end
+                        end
+                        local entry = {
+                            id       = tostring(sMissionID),
+                            division = sDiv,
+                            state    = tostring(sState),
+                        }
+                        if sState == "offered" then
+                            tOfferedContracts[#tOfferedContracts + 1] = entry
+                        elseif sState == "active" then
+                            tActiveContracts[#tActiveContracts + 1] = entry
+                        elseif sState == "complete" then
+                            tCompletedContracts[#tCompletedContracts + 1] = entry
+                        end
+                    end
+                end
+            end
+        end
+    end
+
     local tCampaign = {
         free_expedition_teams  = nFreeExpTeams,
         free_extraction_slots  = nFreeExtractSlots,
@@ -1020,6 +1081,9 @@ JurassicAIBridge._ReadMacroData = function(self)
         extractable_fossil_ids = _FinalizeArray(tExtractIds),
         dead_dino_ids          = _FinalizeArray(tDeadIds),
         unlocked_islands       = _FinalizeArray(tUnlockedIslands),
+        offered_contracts      = _FinalizeArray(tOfferedContracts),
+        active_contracts       = _FinalizeArray(tActiveContracts),
+        completed_contracts    = _FinalizeArray(tCompletedContracts),
     }
 
     return tRatings, tGuests, tPower, tReputation, tCampaign
@@ -1530,6 +1594,124 @@ JurassicAIBridge._ExecuteCommand = function(self, cmd)
     -- 12. Phase 4: Probe Buildable Map (streams [JAI_MAP] chunks)
     if sType == "probe_buildable_map" then
         return self:_ProbeBuildableMap(params.step_m)
+    end
+
+    -- 13. Phase 6: Request Division Contract ("ent" | "sci" | "sec")
+    if sType == "contract_request" then
+        local sDivision = string.lower(tostring(params.division or ""))
+        if sDivision ~= "ent" and sDivision ~= "sci" and sDivision ~= "sec" then
+            return "rejected", "INVALID_DIVISION", "division must be 'ent', 'sci', or 'sec'"
+        end
+        if not self._iMissionManager or not self._iMissionManager.RequestDivisionContract then
+            return "unsupported", "NO_MISSION_API", "Interfaces.IMissionManager unavailable"
+        end
+        if self._iParkSystemsDisableManager and self._iParkSystemsDisableManager.IsContractsDisabled then
+            local bDisabled = _SafeCall(function()
+                return self._iParkSystemsDisableManager:IsContractsDisabled()
+            end) == true
+            if bDisabled then
+                return "rejected", "CONTRACTS_DISABLED", "Contracts are disabled on this island/mode"
+            end
+        end
+        local _, err = _SafeCall(function()
+            self._iMissionManager:RequestDivisionContract(sDivision)
+        end)
+        if err then return "error", "CONTRACT_REQUEST_FAILED", err end
+        return "ok", nil, "Requested division contract for " .. sDivision
+    end
+
+    -- 14. Phase 6: Accept Offered Contract / Mission
+    if sType == "contract_accept" then
+        local sMissionID = tostring(params.mission_id or "")
+        if #sMissionID == 0 then
+            return "rejected", "INVALID_MISSION_ID", "Missing mission_id"
+        end
+        if not self._iMissionManager or not self._iMissionManager.AcceptMission then
+            return "unsupported", "NO_MISSION_API", "Interfaces.IMissionManager unavailable"
+        end
+        local sIslandID = self:_GetIslandID()
+        if not sIslandID then
+            return "error", "NO_ISLAND_ID", "Could not determine current island ID"
+        end
+        local sState = _SafeCall(function()
+            return self._iMissionManager:GetMissionState(sIslandID, sMissionID)
+        end)
+        if sState ~= "offered" then
+            return "rejected", "MISSION_NOT_OFFERED", "Mission " .. sMissionID .. " is not offered (state=" .. tostring(sState) .. ")"
+        end
+        local okA, bSuccess, sErr = pcall(function()
+            return self._iMissionManager:AcceptMission(sIslandID, sMissionID, false)
+        end)
+        if not okA then return "error", "CONTRACT_ACCEPT_FAILED", tostring(bSuccess) end
+        if bSuccess == false then
+            return "rejected", "CONTRACT_ACCEPT_REJECTED", tostring(sErr or "AcceptMission returned false")
+        end
+        return "ok", nil, "Accepted contract/mission " .. sMissionID
+    end
+
+    -- 15. Phase 6: Collect Completed Contract / Mission Reward
+    if sType == "contract_collect" then
+        local sMissionID = tostring(params.mission_id or "")
+        if #sMissionID == 0 then
+            return "rejected", "INVALID_MISSION_ID", "Missing mission_id"
+        end
+        if not self._iMissionManager or not self._iMissionManager.CollectMissionReward then
+            return "unsupported", "NO_MISSION_API", "Interfaces.IMissionManager unavailable"
+        end
+        local sIslandID = self:_GetIslandID()
+        if not sIslandID then
+            return "error", "NO_ISLAND_ID", "Could not determine current island ID"
+        end
+        local sState = _SafeCall(function()
+            return self._iMissionManager:GetMissionState(sIslandID, sMissionID)
+        end)
+        if sState ~= "complete" then
+            return "rejected", "MISSION_NOT_COMPLETE", "Mission " .. sMissionID .. " is not complete (state=" .. tostring(sState) .. ")"
+        end
+        local okC, bSuccess, sErr = pcall(function()
+            return self._iMissionManager:CollectMissionReward(sIslandID, sMissionID)
+        end)
+        if not okC then return "error", "CONTRACT_COLLECT_FAILED", tostring(bSuccess) end
+        if bSuccess == false then
+            return "rejected", "CONTRACT_COLLECT_REJECTED", tostring(sErr or "CollectMissionReward returned false")
+        end
+        return "ok", nil, "Collected reward for contract/mission " .. sMissionID
+    end
+
+    -- 16. Phase 6: Switch Island (Assert-safe pre-validation)
+    if sType == "island_switch" then
+        local sTargetIsland = tostring(params.island_id or "")
+        if #sTargetIsland == 0 then
+            return "rejected", "INVALID_ISLAND_ID", "Missing island_id"
+        end
+        if not self._iIslandSwitchManager or not self._iIslandSwitchManager.SwitchIsland then
+            return "unsupported", "NO_ISLAND_SWITCH_API", "Interfaces.IIslandSwitchManager unavailable"
+        end
+        local bSwitching = _SafeCall(function()
+            return self._iIslandSwitchManager:IsSwitchingIsland()
+        end) == true
+        if bSwitching then
+            return "rejected", "ALREADY_SWITCHING_ISLAND", "Island switch already in progress"
+        end
+        local sCurrentIsland = self:_GetIslandID()
+        if sTargetIsland == sCurrentIsland then
+            return "rejected", "ALREADY_ON_ISLAND", "Already on island " .. sTargetIsland
+        end
+        local tCareer = self:_GetCurrentCareer()
+        if not tCareer or not tCareer.GetIslandUnlocked then
+            return "error", "NO_CAREER", "Career table unavailable"
+        end
+        local bUnlocked = _SafeCall(function()
+            return tCareer:GetIslandUnlocked(sTargetIsland)
+        end) == true
+        if not bUnlocked then
+            return "rejected", "ISLAND_LOCKED", "Island is not unlocked: " .. sTargetIsland
+        end
+        local _, err = _SafeCall(function()
+            self._iIslandSwitchManager:SwitchIsland(sTargetIsland)
+        end)
+        if err then return "error", "ISLAND_SWITCH_FAILED", err end
+        return "ok", nil, "Initiated island switch to " .. sTargetIsland
     end
 
     return "unsupported", "UNKNOWN_COMMAND", "Unsupported command type: " .. sType

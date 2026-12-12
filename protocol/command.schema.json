@@ -82,9 +82,13 @@
             "research_start",
             "dino_remove_carcass",
             "dino_transport",
-            "probe_buildable_map"
+            "probe_buildable_map",
+            "contract_request",
+            "contract_accept",
+            "contract_collect",
+            "island_switch"
           ],
-          "description": "Supported Phase 2/3/4/5 command types."
+          "description": "Supported Phase 2/3/4/5/6 command types."
         },
         "priority": {
           "type": "string",

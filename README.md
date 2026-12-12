@@ -34,7 +34,10 @@ Jurassic-ai/
 - [x] **Phase 0**：环境勘测与项目初始化（目录结构、`.gitignore`、`README.md`、v0.1 协议草案）
 - [x] **Phase 1**：打通数据导出管道（眼）——实测内部接口、最小 Lua Mod 导出资金与恐龙状态、Python 实时监听打印
 - [x] **Phase 2**：打通基础控制与应急反射层（AI 副驾驶）——指令通道 + 避难所/ACU/巡逻队应急状态机
-- [x] **Phase 3**：经营优化与自动建造探索——恐龙 ROI/混养规划器、模块化工业布局求解器、孵化场接口接入与建造 API 逆向定位（`BuildFoundation`/`BuildConnection` 坐标结构体待实机校准）
+- [x] **Phase 3**：经营优化与自动建造探索——恐龙 ROI/混养规划器、模块化工业布局求解器、孵化场接口接入与建造 API 逆向定位
+- [x] **Phase 4**：Protocol v0.2 分频遥测（`JAI_FAST`/`JAI_DELTA`/`JAI_MACRO`/`JAI_MAP`）、统一数字孪生 `WorldModel`、单写者 `TacticalExecutor`（P0 抢占/退避/熔断）与 `CampaignAutomationController`（遗体清理/化石出售与提取/远征派遣）
+- [x] **Phase 5**：实机验证异步自动建造器（`JurassicAIBuilder.lua`：`build_place`/`fence_place`/`network_place`/`terrain_brush`）、12 候选螺旋地形微调重试、实时 `BuildableMap` 选址求解器与 Layer 3 五星瓶颈优化器（`StrategicOptimizer`）
+- [x] **Phase 6**：全战役自主闭环——真实网络元素 ID（`WireElement`/`PylonElement`/`FlatFancyPathElement`）、Layer 2 战役阶段状态机（`CampaignPhaseFSM`）、三部门声望防破坏平衡器（自动请领/接取/领取合同）、跨岛自动切换（`island_switch`）与断点持久化（`runtime/checkpoint.json`）
 
 ## 开发约束
 

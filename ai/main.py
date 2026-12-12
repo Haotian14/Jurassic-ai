@@ -13,6 +13,7 @@ from .bridge.models import CommandAck, CommandItem, GameStateSnapshot
 from .bridge.watcher import DEFAULT_JWE_LOG, LogStateWatcher
 from .bridge.world_model import WorldModel
 from .campaign.automation import CampaignAutomationController
+from .campaign.phase_fsm import CampaignPhaseFSM
 from .emergency.fsm import EmergencyReflexFSM
 from .layout.solver import IndustrialLayoutSolver
 from .optimizer.planner import plan_cohabitation_park, rank_species_by_roi
@@ -251,6 +252,13 @@ def build_arg_parser(default_cmd_file: Optional[Path] = None) -> argparse.Argume
         help="End world coordinate 'x2,z2' for --fence",
     )
     parser.add_argument(
+        "--switch-island",
+        type=str,
+        default=None,
+        metavar="ISLAND_ID",
+        help="Send an island_switch command to switch to ISLAND_ID and wait for Ack",
+    )
+    parser.add_argument(
         "--probe-map",
         action="store_true",
         help="Request buildable area map via probe_buildable_map and print summary",
@@ -356,6 +364,16 @@ def main() -> None:
         send_and_wait_ack(watcher, dispatcher, item, timeout=args.timeout)
         return
 
+    if args.switch_island:
+        item = CommandItem(
+            cmd_id=f"cli-switch-{uuid.uuid4().hex[:6]}",
+            type="island_switch",
+            priority="high",
+            params={"island_id": args.switch_island},
+        )
+        send_and_wait_ack(watcher, dispatcher, item, timeout=args.timeout)
+        return
+
     if args.ping or args.cmd:
         cmd_type = "ping" if args.ping else args.cmd
         params = {"target_id": args.target} if args.target else {}
@@ -384,6 +402,11 @@ def main() -> None:
     world = WorldModel()
     fsm = EmergencyReflexFSM() if active_ai else None
     campaign_ctrl = CampaignAutomationController() if active_ai else None
+    phase_fsm = (
+        CampaignPhaseFSM(checkpoint_path=repo_root / "runtime" / "checkpoint.json")
+        if args.autonomous
+        else None
+    )
     strategic_opt = StrategicOptimizer() if args.autonomous else None
     executor = TacticalExecutor(dispatcher=dispatcher, world_model=world) if active_ai else None
 
@@ -398,7 +421,7 @@ def main() -> None:
         )
 
     if args.autonomous:
-        mode = "PHASE 5 AUTONOMOUS (Emergency + Tactical Jitter + Campaign + Layer 3 StrategicOptimizer)"
+        mode = "PHASE 6 AUTONOMOUS (Emergency + Tactical Jitter + Campaign + Layer 2 PhaseFSM + Layer 3 StrategicOptimizer)"
     elif args.copilot:
         mode = "PHASE 4 AI COPILOT (WorldModel + EmergencyFSM + TacticalExecutor + CampaignAutomation)"
     else:
@@ -425,6 +448,9 @@ def main() -> None:
                     if campaign_ctrl is not None and executor is not None:
                         campaign_cmds = campaign_ctrl.evaluate(world)
                         executor.enqueue_many(campaign_cmds)
+                    if phase_fsm is not None and executor is not None:
+                        phase_cmds = phase_fsm.evaluate(world)
+                        executor.enqueue_many(phase_cmds)
                     if strategic_opt is not None and executor is not None:
                         strategic_cmds = strategic_opt.evaluate(world)
                         executor.enqueue_many(strategic_cmds)

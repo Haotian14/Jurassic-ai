@@ -11,6 +11,16 @@ from ..bridge.models import CommandItem
 from ..bridge.world_model import BuildableMap
 from ..optimizer.planner import EnclosurePlan
 
+# Live-captured JWE1 network element IDs ([JAI_BUILD_PROBE])
+DEFAULT_WALL_ELEMENT = "WireElement"
+DEFAULT_POWER_ELEMENT = "PylonElement"
+DEFAULT_PATH_ELEMENT = "FlatFancyPathElement"
+DEFAULT_NETWORK_ELEMENTS: dict[str, str] = {
+    "Wall": DEFAULT_WALL_ELEMENT,
+    "Power": DEFAULT_POWER_ELEMENT,
+    "Path": DEFAULT_PATH_ELEMENT,
+}
+
 
 @dataclass(frozen=True)
 class Vec2:
@@ -174,11 +184,7 @@ class IndustrialLayoutSolver:
             x1 = x0 + self.enclosure_w
             z1 = z0 + self.enclosure_d
 
-            fence_type = (
-                "HeavySteelElectricFence"
-                if "Carnivore" in enc.theme
-                else "LightSteelFence"
-            )
+            fence_type = DEFAULT_WALL_ELEMENT
             # 4 perimeter fence segments
             bp.fences.extend(
                 [

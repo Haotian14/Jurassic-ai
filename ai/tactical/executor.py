@@ -117,6 +117,9 @@ class TacticalExecutor:
         target = (
             item.params.get("target_id")
             or item.params.get("hatchery_id")
+            or item.params.get("mission_id")
+            or item.params.get("division")
+            or item.params.get("island_id")
             or item.params.get("item_id")
             or item.params.get("site_id")
             or item.params.get("tech_id")

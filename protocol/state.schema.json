@@ -65,6 +65,7 @@
         "health": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
         "feeder_reserves": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
         "is_hatchery": { "type": ["boolean", "null"] },
+        "hatchery_id": { "type": ["string", "integer", "null"] },
         "hatchery_ready_count": { "type": ["integer", "null"], "minimum": 0 },
         "position": { "$ref": "#/$defs/vec3" }
       }
@@ -79,6 +80,16 @@
         "element_type": { "type": ["string", "null"] },
         "is_under_repair": { "type": ["boolean", "null"] },
         "position": { "$ref": "#/$defs/vec3" }
+      }
+    },
+    "contract_entry": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": true,
+      "properties": {
+        "id": { "type": ["string", "integer"] },
+        "division": { "type": ["string", "null"] },
+        "state": { "type": ["string", "null"] }
       }
     },
     "weather": {
@@ -123,7 +134,17 @@
             "shelters_open": { "type": ["boolean", "null"] }
           }
         },
-        "weather": { "$ref": "#/$defs/weather" },
+        "contract_entry": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": true,
+      "properties": {
+        "id": { "type": ["string", "integer"] },
+        "division": { "type": ["string", "null"] },
+        "state": { "type": ["string", "null"] }
+      }
+    },
+    "weather": { "$ref": "#/$defs/weather" },
         "sabotage": { "$ref": "#/$defs/sabotage" },
         "dinosaurs": {
           "type": "array",
@@ -236,6 +257,18 @@
             "available_dig_site_ids": {
               "type": "array",
               "items": { "type": "string" }
+            },
+            "offered_contracts": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/contract_entry" }
+            },
+            "active_contracts": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/contract_entry" }
+            },
+            "completed_contracts": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/contract_entry" }
             }
           }
         }
@@ -293,7 +326,17 @@
           }
         },
         "power": { "type": ["object", "null"], "additionalProperties": true },
-        "weather": { "$ref": "#/$defs/weather" },
+        "contract_entry": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": true,
+      "properties": {
+        "id": { "type": ["string", "integer"] },
+        "division": { "type": ["string", "null"] },
+        "state": { "type": ["string", "null"] }
+      }
+    },
+    "weather": { "$ref": "#/$defs/weather" },
         "dinosaurs": { "type": "array", "items": { "$ref": "#/$defs/dinosaur" } },
         "buildings": { "type": "array", "items": { "$ref": "#/$defs/building" } },
         "alerts": { "type": "array", "items": { "type": "object", "additionalProperties": true } }

@@ -181,6 +181,19 @@ class ReputationState(BaseModel):
     sec: Optional[float] = None
 
 
+class ContractEntry(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    id: str
+    division: Optional[str] = None
+    state: Optional[str] = None
+
+    @field_validator("id", mode="before")
+    @classmethod
+    def _v_id(cls, v: Any) -> Any:
+        return _coerce_str_id(v)
+
+
 class CampaignState(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -191,6 +204,9 @@ class CampaignState(BaseModel):
     dead_dino_ids: list[str] = Field(default_factory=list)
     unlocked_islands: list[str] = Field(default_factory=list)
     available_dig_site_ids: list[str] = Field(default_factory=list)
+    offered_contracts: list[ContractEntry] = Field(default_factory=list)
+    active_contracts: list[ContractEntry] = Field(default_factory=list)
+    completed_contracts: list[ContractEntry] = Field(default_factory=list)
 
     @field_validator("junk_fossil_ids", "extractable_fossil_ids", mode="before")
     @classmethod
@@ -332,6 +348,10 @@ CommandType = Literal[
     "dino_remove_carcass",
     "dino_transport",
     "probe_buildable_map",
+    "contract_request",
+    "contract_accept",
+    "contract_collect",
+    "island_switch",
 ]
 
 CommandPriority = Literal["emergency", "high", "normal", "low"]

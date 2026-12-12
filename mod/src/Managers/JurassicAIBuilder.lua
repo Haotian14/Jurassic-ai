@@ -27,7 +27,7 @@ local UNDO_BUSY_TIMEOUT_SEC   = 3.0
 local INSTANTIATE_TIMEOUT_SEC = 5.0
 local PREVIEW_TIMEOUT_SEC     = 5.0
 local FINALIZE_TIMEOUT_SEC    = 5.0
-local MAX_VALIDATE_TICKS      = 100
+local MAX_VALIDATE_TICKS      = 200
 
 local DEFAULT_SNAP_RANGE_M     = 12
 local DEFAULT_GRADIENT_DEG     = 25
@@ -41,8 +41,14 @@ local NETWORK_SNAP_RADIUS = {
 
 local NETWORK_DEFAULT_WIDTH = {
     Wall  = 1.0,
-    Path  = 4.0,
+    Path  = 12.0,
     Power = 1.0,
+}
+
+local NETWORK_DEFAULT_ELEMENT = {
+    Wall  = "WireElement",
+    Path  = "FlatFancyPathElement",
+    Power = "PylonElement",
 }
 
 local ASYNC_COMMANDS = {
@@ -405,6 +411,9 @@ JurassicAIBuilder._StartNetworkPlace = function(self, job, worldAPIs, onComplete
 
     local sRawElem = params.element_type or params.fence_type
     if type(sRawElem) ~= "string" or #sRawElem == 0 then
+        sRawElem = NETWORK_DEFAULT_ELEMENT[sNetwork]
+    end
+    if type(sRawElem) ~= "string" or #sRawElem == 0 then
         self:_FinishJob(job, worldAPIs, onComplete, "rejected", "INVALID_ELEMENT_TYPE", "Missing fence_type or element_type")
         return
     end
@@ -521,17 +530,33 @@ JurassicAIBuilder._StartNetworkPlace = function(self, job, worldAPIs, onComplete
     local startCtrl = _WorldXZToLocalVec2(self._Vector2, startTransQ, ux * ctrlLen, uz * ctrlLen)
     local endCtrl   = _WorldXZToLocalVec2(self._Vector2, endTransQ, -ux * ctrlLen, -uz * ctrlLen)
 
-    local token, tokErr = _SafeCall(function()
-        return api.entity.CreateRequestCompletionToken()
-    end)
-    if not token then
-        self:_FinishJob(job, worldAPIs, onComplete, "error", "BUILD_FAILED", "CreateRequestCompletionToken failed: " .. tostring(tokErr))
-        return
-    end
+    job.sNetwork       = sNetwork
+    job.sElement       = sElement
+    job.nWidth         = nWidth
+    job.eNetwork       = eNetwork
+    job.startJunc      = startJunc
+    job.endJunc        = endJunc
+    job.needStartJunc  = needStartJunc
+    job.needEndJunc    = needEndJunc
+    job.startTransQ    = startTransQ
+    job.endTransQ      = endTransQ
+    job.startCtrl      = startCtrl
+    job.endCtrl        = endCtrl
+    job.didFlattenPass = false
 
+    -- Match JWE1 BuildJunction -> BuildJunctionAndConnection:
+    -- Instantiate startJunc FIRST and wait until HaveRequestsCompleted(token1)
+    -- before instantiating ConnectionFoundation referencing StartEntity = startJunc.
     if needStartJunc then
+        local token1, tokErr = _SafeCall(function()
+            return api.entity.CreateRequestCompletionToken()
+        end)
+        if not token1 then
+            self:_FinishJob(job, worldAPIs, onComplete, "error", "BUILD_FAILED", "CreateRequestCompletionToken failed: " .. tostring(tokErr))
+            return
+        end
         local ent, err = _SafeCall(function()
-            return api.entity.InstantiatePrefab("JunctionFoundation", nil, token, startTransQ, eNetwork, false, {
+            return api.entity.InstantiatePrefab("JunctionFoundation", nil, token1, startTransQ, eNetwork, false, {
                 Network = eNetwork,
                 Element = sElement,
                 Radius  = 0.5 * nWidth,
@@ -541,35 +566,51 @@ JurassicAIBuilder._StartNetworkPlace = function(self, job, worldAPIs, onComplete
             self:_BeginCancelOrFail(job, worldAPIs, onComplete, "error", "BUILD_FAILED", "InstantiatePrefab(start JunctionFoundation) failed: " .. tostring(err))
             return
         end
-        startJunc = ent
+        job.startJunc       = ent
+        job.completionToken = token1
         job.tempEntities[#job.tempEntities + 1] = ent
+        job.state           = "WAIT_INSTANTIATE_START_JUNC"
+        job.stateTime       = 0.0
+        return
     end
 
-    if needEndJunc then
+    self:_InstantiateNetworkEndAndConn(job, worldAPIs, onComplete)
+end
+
+JurassicAIBuilder._InstantiateNetworkEndAndConn = function(self, job, worldAPIs, onComplete)
+    local token2, tokErr = _SafeCall(function()
+        return api.entity.CreateRequestCompletionToken()
+    end)
+    if not token2 then
+        self:_BeginCancelOrFail(job, worldAPIs, onComplete, "error", "BUILD_FAILED", "CreateRequestCompletionToken failed: " .. tostring(tokErr))
+        return
+    end
+
+    if job.needEndJunc then
         local ent, err = _SafeCall(function()
-            return api.entity.InstantiatePrefab("JunctionFoundation", nil, token, endTransQ, eNetwork, false, {
-                Network = eNetwork,
-                Element = sElement,
-                Radius  = 0.5 * nWidth,
+            return api.entity.InstantiatePrefab("JunctionFoundation", nil, token2, job.endTransQ, job.eNetwork, false, {
+                Network = job.eNetwork,
+                Element = job.sElement,
+                Radius  = 0.5 * job.nWidth,
             })
         end)
         if not ent then
             self:_BeginCancelOrFail(job, worldAPIs, onComplete, "error", "BUILD_FAILED", "InstantiatePrefab(end JunctionFoundation) failed: " .. tostring(err))
             return
         end
-        endJunc = ent
+        job.endJunc = ent
         job.tempEntities[#job.tempEntities + 1] = ent
     end
 
     local connEnt, connErr = _SafeCall(function()
-        return api.entity.InstantiatePrefab("ConnectionFoundation", nil, token, endTransQ, eNetwork, false, {
-            Network            = eNetwork,
-            Element            = sElement,
-            Width              = nWidth,
-            StartEntity        = startJunc,
-            EndEntity          = endJunc,
-            StartControlOffset = startCtrl,
-            EndControlOffset   = endCtrl,
+        return api.entity.InstantiatePrefab("ConnectionFoundation", nil, token2, job.endTransQ, job.eNetwork, false, {
+            Network            = job.eNetwork,
+            Element            = job.sElement,
+            Width              = job.nWidth,
+            StartEntity        = job.startJunc,
+            EndEntity          = job.endJunc,
+            StartControlOffset = job.startCtrl,
+            EndControlOffset   = job.endCtrl,
         })
     end)
     if not connEnt then
@@ -577,16 +618,8 @@ JurassicAIBuilder._StartNetworkPlace = function(self, job, worldAPIs, onComplete
         return
     end
     job.tempEntities[#job.tempEntities + 1] = connEnt
-
-    job.sNetwork        = sNetwork
-    job.sElement        = sElement
-    job.eNetwork        = eNetwork
-    job.startJunc       = startJunc
-    job.endJunc         = endJunc
-    job.needStartJunc   = needStartJunc
-    job.needEndJunc     = needEndJunc
     job.connEntity      = connEnt
-    job.completionToken = token
+    job.completionToken = token2
     job.state           = "WAIT_INSTANTIATE"
     job.stateTime       = 0.0
 end
@@ -765,7 +798,10 @@ JurassicAIBuilder._PreparePreview = function(self, job, worldAPIs, onComplete)
             return
         end
     else
-        -- fence_place / network_place
+        -- fence_place / network_place:
+        -- Match BuildingMode._BeginPreview + BuildJunctionAndConnection:
+        -- PreviewChangeList runs first WITHOUT UpdateFoundationOperationsAndFlatten;
+        -- if flatten is needed, VALIDATE_PREVIEW runs the 2nd pass (Cancel -> Flatten -> Preview).
         if worldAPIs.civileng.SetCanAdaptNetworks then
             _SafeCall(function() worldAPIs.civileng:SetCanAdaptNetworks(true) end)
             job.canAdaptReset = true
@@ -778,7 +814,6 @@ JurassicAIBuilder._PreparePreview = function(self, job, worldAPIs, onComplete)
                 worldAPIs.civileng:BuildFoundation(hierarchy, job.endJunc)
             end
             worldAPIs.civileng:BuildFoundation(hierarchy, job.connEntity)
-            hierarchy:UpdateFoundationOperationsAndFlatten(DEFAULT_GRADIENT_DEG, DEFAULT_FLATTEN_MARGIN_M)
         end)
         if bfErr then
             self:_BeginCancelOrFail(job, worldAPIs, onComplete, "error", "BUILD_FAILED", "Network BuildFoundation failed: " .. tostring(bfErr))
@@ -795,6 +830,7 @@ JurassicAIBuilder._PreparePreview = function(self, job, worldAPIs, onComplete)
     end
 
     job.hierarchy     = hierarchy
+    job.changeList    = changeList
     job.undoToken     = undoToken
     job.undoPreview   = undoPreview
     job.previewActive = true
@@ -850,7 +886,22 @@ JurassicAIBuilder.Advance = function(self, dt, worldAPIs, onComplete)
         return
     end
 
-    -- STATE 2: Poll async entity instantiation completion
+    -- STATE 2A: Poll start junction instantiation before creating connection
+    if job.state == "WAIT_INSTANTIATE_START_JUNC" then
+        local bDone = _SafeCall(function()
+            return api.entity.HaveRequestsCompleted(job.completionToken)
+        end) == true
+        if bDone then
+            self:_InstantiateNetworkEndAndConn(job, worldAPIs, onComplete)
+            return
+        end
+        if job.stateTime >= INSTANTIATE_TIMEOUT_SEC then
+            self:_BeginCancelOrFail(job, worldAPIs, onComplete, "rejected", "PREVIEW_TIMEOUT", "Timed out waiting for start junction instantiation")
+        end
+        return
+    end
+
+    -- STATE 2B: Poll async entity instantiation completion
     if job.state == "WAIT_INSTANTIATE" then
         local bDone = _SafeCall(function()
             return api.entity.HaveRequestsCompleted(job.completionToken)
@@ -932,10 +983,61 @@ JurassicAIBuilder.Advance = function(self, dt, worldAPIs, onComplete)
                 return api.undo.GetCommitFailReasons(job.undoPreview)
             end)
             local errCode, errMsg = _MapFailReasons(okR and tFailReasons or nil)
+            -- For network placements, mirror BuildingMode._DealWithUpdate:
+            -- if pass 1 fails on terrain flattening, cancel -> UpdateFoundationOperationsAndFlatten -> re-preview once.
+            if (job.cmd_type == "fence_place" or job.cmd_type == "network_place")
+                and (not job.didFlattenPass)
+                and errCode == "CANT_FLATTEN_TERRAIN"
+                and api and api.undo and api.undo.CancelPreview then
+                local okC, cancelToken = pcall(function()
+                    return api.undo.CancelPreview(job.undoPreview)
+                end)
+                if okC and cancelToken ~= nil then
+                    job.didFlattenPass = true
+                    job.previewActive  = false
+                    job.cancelToken    = cancelToken
+                    job.state          = "WAIT_CANCEL_FOR_FLATTEN"
+                    job.stateTime      = 0.0
+                    return
+                end
+            end
             local status = (errCode == "BUILD_FAILED") and "error" or "rejected"
             self:_BeginCancelOrFail(job, worldAPIs, onComplete, status, errCode, errMsg)
             return
         end
+    end
+
+    -- STATE 4B: Second-pass network flatten after CancelPreview (matches BuildingMode._DealWithUpdate)
+    if job.state == "WAIT_CANCEL_FOR_FLATTEN" then
+        local bDone = _SafeCall(function()
+            return api.undo.IsOperationComplete(job.cancelToken)
+        end) == true
+        if bDone then
+            local _, updErr = _SafeCall(function()
+                job.hierarchy:UpdateFoundationOperationsAndFlatten(DEFAULT_GRADIENT_DEG, DEFAULT_FLATTEN_MARGIN_M)
+            end)
+            if updErr then
+                self:_BeginCancelOrFail(job, worldAPIs, onComplete, "error", "BUILD_FAILED", "UpdateFoundationOperationsAndFlatten failed: " .. tostring(updErr))
+                return
+            end
+            local okPrev, undoToken, undoPreview = pcall(function()
+                return api.undo.PreviewChangeList(job.changeList)
+            end)
+            if (not okPrev) or undoToken == nil or undoPreview == nil then
+                self:_BeginCancelOrFail(job, worldAPIs, onComplete, "error", "BUILD_FAILED", "Re-preview failed: " .. tostring(undoToken))
+                return
+            end
+            job.undoToken     = undoToken
+            job.undoPreview   = undoPreview
+            job.previewActive = true
+            job.state         = "WAIT_PREVIEW"
+            job.stateTime     = 0.0
+            return
+        end
+        if job.stateTime >= FINALIZE_TIMEOUT_SEC then
+            self:_BeginCancelOrFail(job, worldAPIs, onComplete, "rejected", "PREVIEW_TIMEOUT", "Timed out cancelling network preview for flatten pass")
+        end
+        return
     end
 
     -- STATE 5: Poll CommitPreview completion
