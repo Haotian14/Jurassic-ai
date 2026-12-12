@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 import uuid
 
-from ..bridge.models import CommandItem, GameStateSnapshot
+from ..bridge.models import CommandAck, CommandItem, GameStateSnapshot
 
 
 class EmergencyReflexFSM:
@@ -30,6 +30,18 @@ class EmergencyReflexFSM:
         self.feeder_resupply_threshold = feeder_resupply_threshold
         self._cooldowns: dict[str, float] = {}
         self._storm_opened_shelters: bool = False
+        self._shelter_order: tuple[str, bool] | None = None
+
+    def handle_ack(self, ack: CommandAck) -> None:
+        if self._shelter_order is None:
+            return
+        cmd_id, opening = self._shelter_order
+        for result in ack.results:
+            if result.cmd_id == cmd_id:
+                if result.status == "ok":
+                    self._storm_opened_shelters = opening
+                self._shelter_order = None
+                return
 
     def _ready(self, key: str, cooldown_sec: float, now: float) -> bool:
         last = self._cooldowns.get(key)
@@ -50,10 +62,13 @@ class EmergencyReflexFSM:
 
         # 1. Storm Reflex (Shelters)
         if snap.weather is not None:
-            storm_active = bool(snap.weather.storm_warning)
+            storm_active = bool(snap.weather.storm_warning or (snap.weather.active_storm_count or 0) > 0)
             shelters_open = snap.park.shelters_open
 
-            if storm_active and shelters_open is not True:
+            # A park without shelters reports neither open nor closed. Avoid
+            # reissuing a successful blanket order every 15 s in that case.
+            if storm_active and (shelters_open is False or
+                                 (shelters_open is None and not self._storm_opened_shelters)):
                 if self._ready("shelter:open", self.shelter_cooldown_sec, now):
                     commands.append(
                         CommandItem(
@@ -64,9 +79,14 @@ class EmergencyReflexFSM:
                         )
                     )
                     self._mark("shelter:open", now)
-                    self._storm_opened_shelters = True
-            elif not storm_active and self._storm_opened_shelters and shelters_open is True:
-                if self._ready("shelter:close", self.shelter_cooldown_sec, now):
+                    self._shelter_order = (commands[-1].cmd_id, True)
+            elif storm_active and shelters_open and self._shelter_order:
+                self._storm_opened_shelters = True
+            elif not storm_active and self._storm_opened_shelters:
+                if shelters_open is False:
+                    self._storm_opened_shelters = False
+                    self._shelter_order = None
+                elif self._ready("shelter:close", self.shelter_cooldown_sec, now):
                     commands.append(
                         CommandItem(
                             cmd_id=self._cmd_id("shelter-close"),
@@ -76,7 +96,7 @@ class EmergencyReflexFSM:
                         )
                     )
                     self._mark("shelter:close", now)
-                    self._storm_opened_shelters = False
+                    self._shelter_order = (commands[-1].cmd_id, False)
 
         # 2. Escaped / Fence-Attacking Dinosaur Reflex (ACU Tranquilize)
         for d in snap.dinosaurs:

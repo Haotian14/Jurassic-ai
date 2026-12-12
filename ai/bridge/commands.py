@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 import uuid
 from pathlib import Path
@@ -15,6 +16,16 @@ class CommandDispatcher:
 
     def __init__(self, command_path: Path) -> None:
         self.command_path = command_path
+
+    def retire(self, batch_id: str) -> None:
+        """Remove our single-writer mailbox entry so reload cannot replay it."""
+        try:
+            payload = json.loads(self.command_path.read_text(encoding="utf-8"))
+            if isinstance(payload, dict) and payload.get("batch_id") == batch_id:
+                self.command_path.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            # A missing, locked or malformed mailbox is not ours to replace.
+            return
 
     def send(
         self,

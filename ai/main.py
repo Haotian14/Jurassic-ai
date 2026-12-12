@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import time
 import uuid
 from pathlib import Path
@@ -15,7 +16,7 @@ from .bridge.world_model import WorldModel
 from .campaign.automation import CampaignAutomationController
 from .campaign.phase_fsm import CampaignPhaseFSM
 from .emergency.fsm import EmergencyReflexFSM
-from .layout.solver import IndustrialLayoutSolver
+from .layout.solver import DEFAULT_NETWORK_ELEMENTS, IndustrialLayoutSolver
 from .optimizer.planner import plan_cohabitation_park, rank_species_by_roi
 from .strategic.optimizer import StrategicOptimizer
 from .tactical.executor import TacticalExecutor
@@ -26,7 +27,10 @@ def parse_xz(value: str) -> tuple[float, float]:
     parts = [p.strip() for p in value.split(",")]
     if len(parts) != 2:
         raise ValueError(f"Expected 'x,z' coordinate pair, got: {value!r}")
-    return float(parts[0]), float(parts[1])
+    x, z = map(float, parts)
+    if not (math.isfinite(x) and math.isfinite(z)):
+        raise ValueError("Coordinates must be finite")
+    return x, z
 
 
 def _fmt_pct(val: float | None) -> str:
@@ -136,8 +140,10 @@ def run_probe_map(
         for ack in res.acks:
             if ack.batch_id == batch.batch_id:
                 print(format_ack(ack))
+                dispatcher.retire(batch.batch_id)
                 ack_seen = True
         if world.buildable_map.is_complete:
+            dispatcher.retire(batch.batch_id)
             bmap = world.buildable_map
             counts = bmap.cell_counts()
             print(
@@ -155,6 +161,7 @@ def run_probe_map(
         time.sleep(0.2)
 
     if not ack_seen:
+        dispatcher.retire(batch.batch_id)
         print(f"[Jurassic-ai] Timeout ({timeout}s) waiting for Ack and [JAI_MAP] chunks.")
     else:
         print(
@@ -173,13 +180,15 @@ def send_and_wait_ack(
     batch = dispatcher.send([item])
     print(f"[Jurassic-ai] Sent {item.type} (batch={batch.batch_id}), waiting for Ack...")
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        _, acks = watcher.poll()
-        for ack in acks:
-            if ack.batch_id == batch.batch_id:
-                print(format_ack(ack))
-                return ack
-        time.sleep(0.2)
+    try:
+        while time.monotonic() < deadline:
+            for ack in watcher.poll_frames().acks:
+                if ack.batch_id == batch.batch_id:
+                    print(format_ack(ack))
+                    return ack
+            time.sleep(0.2)
+    finally:
+        dispatcher.retire(batch.batch_id)
     print(f"[Jurassic-ai] Timeout ({timeout}s) waiting for Ack.")
     return None
 
@@ -189,7 +198,7 @@ def build_arg_parser(default_cmd_file: Optional[Path] = None) -> argparse.Argume
         repo_root = Path(__file__).resolve().parent.parent
         default_cmd_file = repo_root / "runtime" / "command.json"
 
-    parser = argparse.ArgumentParser(description="Jurassic-ai Phase 5 Bridge, Builder & Autonomous Brain")
+    parser = argparse.ArgumentParser(description="Jurassic-ai Phase 6 Bridge, Builder & Autonomous Brain")
     parser.add_argument("--log-file", type=Path, default=DEFAULT_JWE_LOG)
     parser.add_argument("--command-file", type=Path, default=default_cmd_file)
     parser.add_argument("--interval", type=float, default=0.25)
@@ -202,8 +211,15 @@ def build_arg_parser(default_cmd_file: Optional[Path] = None) -> argparse.Argume
     parser.add_argument(
         "--autonomous",
         action="store_true",
-        help="Enable Phase 5 Full Autonomous mode (Emergency + Tactical Jitter + Campaign + Layer 3 StrategicOptimizer + auto map probe)",
+        help="Run Phase 6 automation on fresh telemetry",
     )
+    parser.add_argument("--duration", type=float, help="Stop monitoring or automation after N seconds")
+    parser.add_argument("--request-contracts", action="store_true",
+                        help="Allow autonomous contract requests (may pause JWE1 for a modal)")
+    parser.add_argument("--network", choices=DEFAULT_NETWORK_ELEMENTS, help="Place a segment using --from and --to")
+    parser.add_argument("--brush", choices=("forest", "water"), help="Apply a terrain brush at --pos")
+    parser.add_argument("--radius", type=float, default=10.0)
+    parser.add_argument("--strength", type=float, default=0.65)
     parser.add_argument("--ping", action="store_true", help="Send a ping command and wait for Ack")
     parser.add_argument("--cmd", type=str, default=None, help="Send a single command type and wait for Ack")
     parser.add_argument("--target", type=str, default=None, help="Optional target_id for --cmd")
@@ -344,19 +360,34 @@ def main() -> None:
         send_and_wait_ack(watcher, dispatcher, item, timeout=args.timeout)
         return
 
-    if args.fence:
+    if args.brush:
+        if not args.pos or not 1 <= args.radius <= 100 or not 0.05 <= args.strength <= 1:
+            parser.error("--brush requires --pos, radius 1..100 and strength 0.05..1")
+        x, z = parse_xz(args.pos)
+        item = CommandItem(
+            cmd_id=f"cli-brush-{uuid.uuid4().hex[:6]}",
+            type="terrain_brush", priority="high",
+            params={"brush_type": args.brush, "position": {"x": x, "z": z},
+                    "radius": args.radius, "strength": args.strength},
+        )
+        send_and_wait_ack(watcher, dispatcher, item, timeout=args.timeout)
+        return
+
+    if args.fence or args.network:
         if not args.fence_from or not args.fence_to:
-            parser.error("--fence requires --from <x1,z1> and --to <x2,z2>")
+            parser.error("--fence/--network requires --from <x1,z1> and --to <x2,z2>")
         x1, z1 = parse_xz(args.fence_from)
         x2, z2 = parse_xz(args.fence_to)
+        if math.hypot(x2 - x1, z2 - z1) < 1 or (args.network and args.fence):
+            parser.error("Choose one network command and endpoints at least 1 m apart")
         item = CommandItem(
-            cmd_id=f"cli-fence-{uuid.uuid4().hex[:6]}",
-            type="fence_place",
+            cmd_id=f"cli-segment-{uuid.uuid4().hex[:6]}",
+            type="network_place" if args.network else "fence_place",
             priority="high",
             params={
-                "network": "Wall",
-                "fence_type": args.fence,
-                "element_type": args.fence,
+                "network": args.network or "Wall",
+                **({"fence_type": args.fence} if args.fence else {}),
+                "element_type": args.fence or DEFAULT_NETWORK_ELEMENTS[args.network],
                 "start": {"x": x1, "z": z1},
                 "end": {"x": x2, "z": z2},
             },
@@ -400,25 +431,12 @@ def main() -> None:
 
     active_ai = bool(args.copilot or args.autonomous)
     world = WorldModel()
-    fsm = EmergencyReflexFSM() if active_ai else None
-    campaign_ctrl = CampaignAutomationController() if active_ai else None
-    phase_fsm = (
-        CampaignPhaseFSM(checkpoint_path=repo_root / "runtime" / "checkpoint.json")
-        if args.autonomous
-        else None
-    )
-    strategic_opt = StrategicOptimizer() if args.autonomous else None
-    executor = TacticalExecutor(dispatcher=dispatcher, world_model=world) if active_ai else None
-
-    if args.autonomous and executor is not None:
-        executor.enqueue(
-            CommandItem(
-                cmd_id=f"startup-map-{uuid.uuid4().hex[:6]}",
-                type="probe_buildable_map",
-                priority="high",
-                params={"step_m": args.step_m},
-            )
-        )
+    if active_ai:
+        watcher.seek_to_end()
+    session = None
+    executor = None
+    last_fast = None
+    deadline = time.monotonic() + args.duration if args.duration is not None else None
 
     if args.autonomous:
         mode = "PHASE 6 AUTONOMOUS (Emergency + Tactical Jitter + Campaign + Layer 2 PhaseFSM + Layer 3 StrategicOptimizer)"
@@ -429,35 +447,63 @@ def main() -> None:
     print(f"[Jurassic-ai] Mode: {mode} | Tailing {args.log_file} (Ctrl+C to stop)...")
 
     try:
-        while True:
+        while deadline is None or time.monotonic() < deadline:
             res = watcher.poll_frames()
+            now = time.monotonic()
+            updated = world.apply_poll_result(res)
+            if active_ai and world.ready and session != world.reset_count:
+                if executor and executor.in_flight_batch:
+                    dispatcher.retire(executor.in_flight_batch.batch_id)
+                session = world.reset_count
+                executor = TacticalExecutor(dispatcher=dispatcher, world_model=world)
+                fsm = EmergencyReflexFSM()
+                campaign_ctrl = CampaignAutomationController()
+                if args.autonomous:
+                    phase_fsm = CampaignPhaseFSM(
+                        checkpoint_path=repo_root / "runtime" / "checkpoint.json",
+                        request_contracts=args.request_contracts,
+                    )
+                    strategic_opt = StrategicOptimizer(min_clearance_m=35.0)
+                    next_probe = now
+            if res.fast_frames or res.legacy_snapshots:
+                last_fast = now
+            live = last_fast is not None and now - last_fast < 3.0 and not world.is_paused
             for ack in res.acks:
                 print(format_ack(ack), flush=True)
                 if executor is not None:
+                    fsm.handle_ack(ack)
                     executor.handle_ack(ack)
 
-            updated = world.apply_poll_result(res)
             if updated:
                 snap = world.to_snapshot()
                 if snap is not None:
                     watcher.mirror_snapshot(snap)
                     print(format_snapshot(snap, defcon=world.defcon), flush=True)
-                    if fsm is not None and executor is not None:
-                        emergency_cmds = fsm.evaluate(snap)
-                        executor.enqueue_many(emergency_cmds)
-                    if campaign_ctrl is not None and executor is not None:
-                        campaign_cmds = campaign_ctrl.evaluate(world)
-                        executor.enqueue_many(campaign_cmds)
-                    if phase_fsm is not None and executor is not None:
-                        phase_cmds = phase_fsm.evaluate(world)
-                        executor.enqueue_many(phase_cmds)
-                    if strategic_opt is not None and executor is not None:
-                        strategic_cmds = strategic_opt.evaluate(world)
-                        executor.enqueue_many(strategic_cmds)
+                    if executor is not None and live:
+                        executor.enqueue_many(fsm.evaluate(snap))
+                        executor.enqueue_many(campaign_ctrl.evaluate(world))
+                        if args.autonomous:
+                            if not world.buildable_map.is_complete and now >= next_probe:
+                                executor.enqueue(CommandItem(
+                                    cmd_id=f"startup-map-{uuid.uuid4().hex[:6]}",
+                                    type="probe_buildable_map", priority="high",
+                                    params={"step_m": args.step_m},
+                                ))
+                                next_probe = now + 12.0
+                            if world.last_macro_seq is not None and world.last_delta_seq is not None:
+                                executor.enqueue_many(phase_fsm.evaluate(world))
+                                if world.buildable_map.is_complete:
+                                    previous = strategic_opt.last_diagnosis
+                                    executor.enqueue_many(strategic_opt.evaluate(world))
+                                    if previous != strategic_opt.last_diagnosis:
+                                        print(f"[Strategic] {strategic_opt.last_diagnosis}", flush=True)
 
             if executor is not None:
-                batch = executor.tick()
+                batch = executor.tick(allow_dispatch=live)
                 if batch is not None:
+                    if any(c.type in ("contract_request", "island_switch") for c in batch.commands):
+                        # Modal dialogs and transitions can stop Lua polling immediately.
+                        last_fast = None
                     names = ", ".join(f"{c.type}({c.params})" for c in batch.commands)
                     tag = "Autonomous" if args.autonomous else "Copilot"
                     print(
@@ -468,6 +514,9 @@ def main() -> None:
             time.sleep(args.interval)
     except KeyboardInterrupt:
         print("\n[Jurassic-ai] Stopped.")
+    finally:
+        if executor and executor.in_flight_batch:
+            dispatcher.retire(executor.in_flight_batch.batch_id)
 
 
 if __name__ == "__main__":

@@ -95,6 +95,9 @@ class WorldModel:
         self.campaign: Optional[CampaignState] = None
         self.alerts: list[dict] = []
         self.buildable_map: BuildableMap = BuildableMap()
+        # Grid probes miss some roads and network obstructions. Keep exhausted
+        # sites per building type until this island session ends.
+        self.exhausted_sites: dict[str, list[tuple[float, float]]] = {}
 
         # In-flight reservations
         self._reserved_cash: dict[str, float] = {}

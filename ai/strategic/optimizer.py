@@ -10,21 +10,23 @@ from ..bridge.models import CommandItem
 from ..bridge.world_model import WorldModel
 from ..layout.solver import Vec2, find_buildable_site
 
+# JWE 1.12.4 components.buildinguicontext.lua:1508,1522,1554,2428,2501.
+# These are building identifiers. "FossilCentre" is the UI mode name.
 ESSENTIAL_OPS_BUILDINGS: tuple[str, ...] = (
     "ExpeditionCentre",
-    "FossilCentre",
+    "Laboratory",
     "ResearchCenter",
-    "ACUCenter",
-    "RangerStation",
+    "ACU",
+    "RangerCentre",
 )
 
 # Normalized alias tokens to match existing JWE1 building types/names (UK/US spellings).
 _OPS_MATCH_TOKENS: dict[str, tuple[str, ...]] = {
     "ExpeditionCentre": ("expeditioncentre", "expeditioncenter"),
-    "FossilCentre": ("fossilcentre", "fossilcenter"),
+    "Laboratory": ("laboratory", "fossilcentre", "fossilcenter"),
     "ResearchCenter": ("researchcenter", "researchcentre"),
-    "ACUCenter": ("acucenter", "acucentre"),
-    "RangerStation": ("rangerstation",),
+    "ACU": ("acu", "acucenter", "acucentre"),
+    "RangerCentre": ("rangercentre", "rangercenter", "rangerstation"),
 }
 
 GUEST_SERVICE_BUILDINGS: dict[str, str] = {
@@ -33,7 +35,7 @@ GUEST_SERVICE_BUILDINGS: dict[str, str] = {
     "fun": "Arcade",
     "shopping": "ClothesShop",
     "toilet": "Restroom",
-    "safety": "EmergencyShelter",
+    "safety": "VisitorShelter",
 }
 
 
@@ -46,10 +48,9 @@ class StrategicOptimizer:
       - ``world.available_capex(emergency_cash_floor) > 0``
 
     Bottleneck priority order:
-      1. Power deficit (``desired_usage > actual_output``, outage IDs, or unpowered buildings)
+      1. Generation deficit (capacity or outage evidence)
          -> ``build_place("PowerStationSmall")`` at a live buildable site.
-      2. Missing essential ops buildings (``ExpeditionCentre``, ``FossilCentre``,
-         ``ResearchCenter``, ``ACUCenter``, ``RangerStation``)
+      2. Missing essential ops buildings in ESSENTIAL_OPS_BUILDINGS
          -> ``build_place(<building_type>)`` at a live buildable site.
       3. Guest service coverage deficit (``food``, ``drink``, ``fun``, ``shopping``,
          ``toilet``, ``safety`` < 0.75)
@@ -98,6 +99,14 @@ class StrategicOptimizer:
         if pts:
             cx = sum(p[0] for p in pts) / len(pts)
             cz = sum(p[1] for p in pts) / len(pts)
+            substations = [
+                b.position for b in world.buildings
+                if b.type.startswith("PowerSubStation") and b.position is not None
+                and b.is_operational and b.is_powered
+            ]
+            if substations:
+                near = min(substations, key=lambda p: (p.x - cx) ** 2 + (p.z - cz) ** 2)
+                return Vec2(near.x, near.z)
             return Vec2(cx, cz)
         if world.buildable_map.origin is not None:
             return Vec2(float(world.buildable_map.origin.x), float(world.buildable_map.origin.z))
@@ -110,7 +119,7 @@ class StrategicOptimizer:
             btype = (b.type or "").lower()
             bname = (b.name or "").lower()
             for tok in tokens:
-                if tok in btype or tok in bname:
+                if tok == btype or f"_{tok} " in bname:
                     return True
         return False
 
@@ -124,7 +133,7 @@ class StrategicOptimizer:
             buildable_map=world.buildable_map,
             preferred_xz=self._preferred_xz(world),
             min_clearance_m=self.min_clearance_m,
-            existing_buildings=world.buildings,
+            existing_buildings=[*world.buildings, *world.exhausted_sites.get(building_type, [])],
         )
         if site is None:
             return None
@@ -142,16 +151,19 @@ class StrategicOptimizer:
 
     @staticmethod
     def _has_power_deficit(world: WorldModel) -> bool:
-        if world.power is not None:
-            actual = world.power.actual_output
-            desired = world.power.desired_usage
-            if actual is not None and desired is not None and desired > actual:
-                return True
-            if world.power.outage_building_ids:
-                return True
+        # GetTotalActualUtilityProduction measures load (research/02 §2.2).
+        # Matanceros reports 22 actual / 38 desired with every building powered.
+        power = world.power
+        if power and power.total_output is not None and power.desired_usage is not None:
+            return power.desired_usage > power.total_output
+        if power and power.outage_building_ids:
+            return True
         if any(b.is_powered is False for b in world.buildings):
             return True
-        return False
+        if any(b.is_powered is True for b in world.buildings):
+            return False
+        return bool(power and power.actual_output is not None and power.desired_usage is not None
+                    and power.desired_usage > power.actual_output)
 
     def evaluate(
         self,
@@ -177,6 +189,10 @@ class StrategicOptimizer:
 
         # 1. Power deficit -> PowerStationSmall
         if self._has_power_deficit(world):
+            if any(b.type.startswith("PowerStation") and b.is_operational is False
+                   for b in world.buildings):
+                self.last_diagnosis = "waiting:power_station_offline"
+                return []
             key = "build:PowerStationSmall"
             self.last_diagnosis = "bottleneck:power_deficit"
             if self._ready(key, self.build_cooldown_sec, now):
@@ -188,6 +204,9 @@ class StrategicOptimizer:
 
         # 2. Missing essential ops buildings
         for ops_type in ESSENTIAL_OPS_BUILDINGS:
+            if any(b.type == ops_type and b.is_operational is False for b in world.buildings):
+                self.last_diagnosis = f"waiting:offline:{ops_type}"
+                return []
             if not self._has_ops_building(world, ops_type):
                 key = f"build:{ops_type}"
                 if self._ready(key, self.build_cooldown_sec, now):
@@ -196,9 +215,10 @@ class StrategicOptimizer:
                         self.last_diagnosis = f"bottleneck:missing_ops:{ops_type}"
                         self._mark(key, now)
                         return [cmd]
+                return []
 
         # 3. Guest service coverage deficit (< 0.75)
-        if world.ratings is not None:
+        if world.ratings is not None and (world.guests is None or world.guests.total != 0):
             deficits: list[tuple[float, str, str]] = []
             for metric, building_type in GUEST_SERVICE_BUILDINGS.items():
                 val = getattr(world.ratings, metric, None)

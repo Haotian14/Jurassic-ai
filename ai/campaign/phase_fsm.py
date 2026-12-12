@@ -98,6 +98,7 @@ class CampaignPhaseFSM:
         sabotage_max_spread: float = 0.30,
         contract_cooldown_sec: float = 15.0,
         switch_cooldown_sec: float = 60.0,
+        request_contracts: bool = True,
     ) -> None:
         self.target_stars = target_stars
         self.checkpoint_path = checkpoint_path
@@ -105,6 +106,7 @@ class CampaignPhaseFSM:
         self.sabotage_max_spread = sabotage_max_spread
         self.contract_cooldown_sec = contract_cooldown_sec
         self.switch_cooldown_sec = switch_cooldown_sec
+        self.request_contracts = request_contracts
 
         self.phase: CampaignPhase = "BOOTSTRAP"
         self.current_island: Optional[str] = None
@@ -212,7 +214,7 @@ class CampaignPhaseFSM:
         stars = self._current_stars(world)
         if island is not None:
             prev_hwm = self.island_star_high_water.get(island, 0.0)
-            if stars > prev_hwm:
+            if round(stars, 3) > prev_hwm:
                 self.island_star_high_water[island] = round(stars, 3)
                 changed = True
 
@@ -344,7 +346,7 @@ class CampaignPhaseFSM:
                                     )
                                 )
                                 self._mark(key, now)
-                        elif not has_active_for_div and not any_offered_for_div:
+                        elif self.request_contracts and not has_active_for_div and not any_offered_for_div:
                             key = f"contract_request:{lowest_div}"
                             if self._ready(key, self.contract_cooldown_sec, now):
                                 commands.append(

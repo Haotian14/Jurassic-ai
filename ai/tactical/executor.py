@@ -210,6 +210,7 @@ class TacticalExecutor:
             return
 
         entries = self._in_flight.entries_by_cmd_id
+        self.dispatcher.retire(ack.batch_id)
         self._in_flight = None
 
         for res in ack.results:
@@ -287,7 +288,10 @@ class TacticalExecutor:
                     )
                 else:
                     self._jitter_counts.pop(dkey, None)
-                    self._jitter_bases.pop(dkey, None)
+                    x0, _, z0, _ = self._jitter_bases.pop(dkey)
+                    building_type = item.params.get("building_type")
+                    if self.world_model is not None and building_type:
+                        self.world_model.exhausted_sites.setdefault(building_type, []).append((x0, z0))
                     self.jitter_exhausted_count += 1
                 continue
 
@@ -315,7 +319,7 @@ class TacticalExecutor:
                 else:
                     self._retry_counts.pop(dkey, None)
 
-    def tick(self, now: Optional[float] = None) -> Optional[CommandBatch]:
+    def tick(self, now: Optional[float] = None, *, allow_dispatch: bool = True) -> Optional[CommandBatch]:
         """Advance the executor: handle timeouts, P0 preemption, and dispatch next batch."""
         now = time.monotonic() if now is None else now
 
@@ -324,6 +328,7 @@ class TacticalExecutor:
             elapsed = now - self._in_flight.sent_at
             if elapsed >= self.ack_timeout_sec:
                 self.timeout_count += 1
+                self.dispatcher.retire(self._in_flight.batch.batch_id)
                 # Release any cash reservations on timed-out batch
                 if self.world_model is not None:
                     for entry in self._in_flight.entries_by_cmd_id.values():
@@ -331,7 +336,7 @@ class TacticalExecutor:
                             self.world_model.release_cash(entry.cash_reservation_key)
                 self._in_flight = None
             elif (
-                not self._in_flight.has_emergency
+                allow_dispatch and not self._in_flight.has_emergency
                 and self._has_ready_emergency(now)
                 and elapsed >= self.preempt_after_sec
             ):
@@ -355,8 +360,19 @@ class TacticalExecutor:
             else:
                 return None
 
+        if not allow_dispatch:
+            return None
         # 2. Select ready commands sorted by (priority_rank, enqueued_at)
-        ready = [q for q in self._queue if q.ready_at <= now and q.item.type not in self._circuit_broken]
+        frozen = self.world_model is not None and self.world_model.is_defcon_red
+        ready = [
+            q for q in self._queue
+            if q.ready_at <= now and q.item.type not in self._circuit_broken
+            and not (frozen and q.item.type in {
+                "build_place", "network_place", "fence_place", "terrain_brush",
+                "island_switch", "contract_request", "contract_accept",
+                "fossil_extract", "expedition_start", "hatchery_release",
+            })
+        ]
         if not ready:
             return None
 
