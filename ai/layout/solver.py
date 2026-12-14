@@ -5,11 +5,19 @@ from __future__ import annotations
 import math
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Iterator, Optional, Sequence
+from typing import Any, Optional, Sequence
 
 from ..bridge.models import CommandItem
 from ..bridge.world_model import BuildableMap
 from ..optimizer.planner import EnclosurePlan
+from .districts import (
+    DistrictPlanner,
+    EnclosureSite,
+    ParkDistricts,
+    Vec2,
+    _extract_xz,
+    route_network_segments,
+)
 
 # Live-captured JWE1 network element IDs ([JAI_BUILD_PROBE])
 DEFAULT_WALL_ELEMENT = "WireElement"
@@ -20,16 +28,6 @@ DEFAULT_NETWORK_ELEMENTS: dict[str, str] = {
     "Power": DEFAULT_POWER_ELEMENT,
     "Path": DEFAULT_PATH_ELEMENT,
 }
-
-
-@dataclass(frozen=True)
-class Vec2:
-    x: float
-    z: float
-
-    def __iter__(self) -> Iterator[float]:
-        yield self.x
-        yield self.z
 
 
 @dataclass
@@ -221,29 +219,6 @@ class IndustrialLayoutSolver:
                 )
 
         return bp
-
-
-def _extract_xz(obj: Any) -> Optional[tuple[float, float]]:
-    """Extract (x, z) coordinates from a BuildingState, PlacedBuilding, Vec2, Vec3, dict, or tuple."""
-    if obj is None:
-        return None
-    if isinstance(obj, Vec2):
-        return (float(obj.x), float(obj.z))
-    if isinstance(obj, (tuple, list)) and len(obj) >= 2:
-        return (float(obj[0]), float(obj[1]))
-    if isinstance(obj, dict):
-        pos = obj.get("position")
-        if isinstance(pos, dict) and "x" in pos and "z" in pos:
-            return (float(pos["x"]), float(pos["z"]))
-        if "x" in obj and "z" in obj:
-            return (float(obj["x"]), float(obj["z"]))
-        return None
-    pos = getattr(obj, "position", None)
-    if pos is not None and hasattr(pos, "x") and hasattr(pos, "z"):
-        return (float(pos.x), float(pos.z))
-    if hasattr(obj, "x") and hasattr(obj, "z"):
-        return (float(obj.x), float(obj.z))
-    return None
 
 
 def find_buildable_site(
