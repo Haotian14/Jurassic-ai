@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Callable, Optional
 
 from ..bridge.commands import CommandDispatcher
 from ..bridge.models import CommandAck, CommandBatch, CommandItem, CommandPriority
@@ -33,6 +33,34 @@ TRANSIENT_BUSY_ERRORS = frozenset({"PREVIEW_TIMEOUT", "UNDO_BUSY"})
 BACKOFF_ONLY_ERRORS = VEHICLE_BUSY_ERRORS | COST_BACKOFF_ERRORS | TRANSIENT_BUSY_ERRORS
 
 DEFAULT_BACKOFF_SCHEDULE: tuple[float, ...] = (3.0, 6.0, 12.0)
+
+ASYNC_BUILDER_COMMANDS: frozenset[str] = frozenset(
+    {
+        "build_place",
+        "fence_place",
+        "network_place",
+        "terrain_brush",
+        "demolish",
+        "gate_place",
+    }
+)
+
+DEFCON_RED_FROZEN_COMMANDS: frozenset[str] = frozenset(
+    {
+        "build_place",
+        "network_place",
+        "fence_place",
+        "terrain_brush",
+        "demolish",
+        "gate_place",
+        "island_switch",
+        "contract_request",
+        "contract_accept",
+        "fossil_extract",
+        "expedition_start",
+        "hatchery_release",
+    }
+)
 
 # 12 deterministic spiral (dx, dz, drot_deg) candidates:
 # rotation tweaks at r=0 first, then expanding spiral rings (r=4m, 8m, 14m).
@@ -82,6 +110,7 @@ class TacticalExecutor:
         world_model: Optional[WorldModel] = None,
         max_batch_size: int = 8,
         ack_timeout_sec: float = 3.0,
+        async_ack_timeout_sec: float = 15.0,
         preempt_after_sec: float = 0.0,
         backoff_schedule: tuple[float, ...] = DEFAULT_BACKOFF_SCHEDULE,
         max_vehicle_retries: int = 5,
@@ -92,6 +121,7 @@ class TacticalExecutor:
         self.world_model = world_model
         self.max_batch_size = max_batch_size
         self.ack_timeout_sec = ack_timeout_sec
+        self.async_ack_timeout_sec = async_ack_timeout_sec
         self.preempt_after_sec = preempt_after_sec
         self.backoff_schedule = backoff_schedule
         self.max_vehicle_retries = max_vehicle_retries
@@ -104,6 +134,7 @@ class TacticalExecutor:
         self._retry_counts: dict[str, int] = {}
         self._jitter_counts: dict[str, int] = {}
         self._jitter_bases: dict[str, tuple[float, float, float, float]] = {}
+        self._ack_listeners: list[Callable[[CommandAck], None]] = []
 
         # Diagnostics counters
         self.dispatched_batches: int = 0
@@ -145,6 +176,11 @@ class TacticalExecutor:
 
     def is_circuit_broken(self, cmd_type: str) -> bool:
         return cmd_type in self._circuit_broken
+
+    def register_ack_listener(self, callback: Callable[[CommandAck], None]) -> None:
+        """Register a callback invoked whenever an in-flight batch receives its CommandAck."""
+        if callback not in self._ack_listeners:
+            self._ack_listeners.append(callback)
 
     def _has_active_dedup_key(self, key: str) -> bool:
         if any(q.dedup_key == key for q in self._queue):
@@ -319,6 +355,9 @@ class TacticalExecutor:
                 else:
                     self._retry_counts.pop(dkey, None)
 
+        for listener in list(self._ack_listeners):
+            listener(ack)
+
     def tick(self, now: Optional[float] = None, *, allow_dispatch: bool = True) -> Optional[CommandBatch]:
         """Advance the executor: handle timeouts, P0 preemption, and dispatch next batch."""
         now = time.monotonic() if now is None else now
@@ -326,7 +365,12 @@ class TacticalExecutor:
         # 1. Check in-flight batch for timeout or P0 emergency preemption
         if self._in_flight is not None:
             elapsed = now - self._in_flight.sent_at
-            if elapsed >= self.ack_timeout_sec:
+            timeout_sec = (
+                self.async_ack_timeout_sec
+                if any(c.type in ASYNC_BUILDER_COMMANDS for c in self._in_flight.batch.commands)
+                else self.ack_timeout_sec
+            )
+            if elapsed >= timeout_sec:
                 self.timeout_count += 1
                 self.dispatcher.retire(self._in_flight.batch.batch_id)
                 # Release any cash reservations on timed-out batch
@@ -367,11 +411,7 @@ class TacticalExecutor:
         ready = [
             q for q in self._queue
             if q.ready_at <= now and q.item.type not in self._circuit_broken
-            and not (frozen and q.item.type in {
-                "build_place", "network_place", "fence_place", "terrain_brush",
-                "island_switch", "contract_request", "contract_accept",
-                "fossil_extract", "expedition_start", "hatchery_release",
-            })
+            and not (frozen and q.item.type in DEFCON_RED_FROZEN_COMMANDS)
         ]
         if not ready:
             return None

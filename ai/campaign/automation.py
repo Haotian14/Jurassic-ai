@@ -1,13 +1,62 @@
-"""CampaignAutomationController: automated carcasses, junk fossils, DNA extraction & expeditions."""
+"""CampaignAutomationController: automated carcasses, fossils, DNA extraction, research & expeditions."""
 
 from __future__ import annotations
 
 import time
 import uuid
-from typing import Optional
+from typing import Any, Optional
 
 from ..bridge.models import CommandItem
 from ..bridge.world_model import WorldModel
+
+_TIER1_TECH_KEYWORDS: tuple[str, ...] = (
+    "power",
+    "output",
+    "outage",
+    "storm",
+    "defence",
+    "defense",
+    "dig",
+    "yield",
+    "extract",
+    "expedition",
+    "team",
+    "vaccine",
+    "disease",
+    "cure",
+)
+_TIER2_TECH_KEYWORDS: tuple[str, ...] = (
+    "fence",
+    "wall",
+    "electric",
+    "steel",
+    "concrete",
+    "hotel",
+    "monorail",
+    "transport",
+    "incubat",
+    "hatchery",
+    "speed",
+    "capacity",
+    "upkeep",
+)
+_TIER3_TECH_KEYWORDS: tuple[str, ...] = (
+    "gene",
+    "genetic",
+    "genome",
+    "mod",
+    "viability",
+    "lifespan",
+    "rating",
+    "skin",
+    "cosmetic",
+    "trait",
+    "fastfood",
+    "restaurant",
+    "arcade",
+    "clothes",
+    "viewing",
+)
 
 
 class CampaignAutomationController:
@@ -15,9 +64,10 @@ class CampaignAutomationController:
 
     Automated responsibilities:
       1. Carcass removal (`dino_remove_carcass`) — zero-CapEx hygiene/safety.
-      2. Junk mineral fossil selling (`fossil_sell_junk`) — zero-CapEx cash generation.
+      2. Junk mineral & redundant DNA fossil selling (`fossil_sell_junk`, `fossil_sell_redundant`).
       3. DNA fossil extraction (`fossil_extract`) — CapEx, paused during DEFCON_RED.
       4. Expedition dispatch (`expedition_start`) — CapEx, paused during DEFCON_RED & requires cash > emergency floor.
+      5. Tiered autonomous research (`research_start`) — CapEx, paused during DEFCON_RED.
     """
 
     def __init__(
@@ -30,6 +80,7 @@ class CampaignAutomationController:
         sell_cooldown_sec: float = 15.0,
         extract_cooldown_sec: float = 20.0,
         expedition_cooldown_sec: float = 30.0,
+        research_cooldown_sec: float = 30.0,
     ) -> None:
         self.emergency_cash_floor = emergency_cash_floor
         self.expedition_cost_estimate = expedition_cost_estimate
@@ -39,6 +90,7 @@ class CampaignAutomationController:
         self.sell_cooldown_sec = sell_cooldown_sec
         self.extract_cooldown_sec = extract_cooldown_sec
         self.expedition_cooldown_sec = expedition_cooldown_sec
+        self.research_cooldown_sec = research_cooldown_sec
         self._cooldowns: dict[str, float] = {}
         self._dig_site_cursor: int = 0
 
@@ -107,7 +159,7 @@ class CampaignAutomationController:
         if campaign is None:
             return commands
 
-        # 2. Sell junk mineral fossils (zero-CapEx, generates cash)
+        # 2. Sell junk mineral fossils & redundant DNA fossils (zero-CapEx, generates cash & frees space)
         for item_id in campaign.junk_fossil_ids:
             key = f"sell_junk:{item_id}"
             if self._ready(key, self.sell_cooldown_sec, now):
@@ -121,7 +173,42 @@ class CampaignAutomationController:
                 )
                 self._mark(key, now)
 
-        # DEFCON_RED freezes all non-emergency CapEx (extractions & expeditions)
+        redundant_ids = list(getattr(campaign, "redundant_fossil_ids", None) or [])
+        inv_size = getattr(campaign, "fossil_inventory_size", None)
+        inv_cap = getattr(campaign, "fossil_inventory_capacity", None)
+        near_full = (
+            inv_size is not None
+            and inv_cap is not None
+            and inv_cap > 0
+            and inv_size >= max(0, inv_cap - 2)
+        )
+        if redundant_ids:
+            for item_id in redundant_ids:
+                key = f"sell_redundant:{item_id}"
+                if self._ready(key, self.sell_cooldown_sec, now):
+                    commands.append(
+                        CommandItem(
+                            cmd_id=self._cmd_id("sell-redundant"),
+                            type="fossil_sell_redundant",
+                            priority="normal",
+                            params={"item_id": int(item_id)},
+                        )
+                    )
+                    self._mark(key, now)
+        elif near_full:
+            key = "sell_redundant:sweep"
+            if self._ready(key, self.sell_cooldown_sec, now):
+                commands.append(
+                    CommandItem(
+                        cmd_id=self._cmd_id("sell-redundant"),
+                        type="fossil_sell_redundant",
+                        priority="normal",
+                        params={},
+                    )
+                )
+                self._mark(key, now)
+
+        # DEFCON_RED freezes all non-emergency CapEx (extractions, expeditions & research)
         if world.is_defcon_red:
             return commands
 
@@ -172,4 +259,65 @@ class CampaignAutomationController:
                     self._mark(key, now)
                     avail_capex -= self.expedition_cost_estimate
 
+        # 5. Tiered autonomous research when research teams free & avail_capex covers cost
+        free_research = getattr(campaign, "free_research_teams", None) or 0
+        available_techs = list(getattr(campaign, "available_techs", None) or [])
+        if free_research > 0 and available_techs:
+            ranked_techs: list[tuple[int, float, int]] = []
+            for tech in available_techs:
+                tid, name, cost, subcat = self._parse_tech_entry(tech)
+                if tid is None:
+                    continue
+                tier = self._classify_tech_tier(name, subcat)
+                if tier is not None:
+                    ranked_techs.append((tier, cost, tid))
+            ranked_techs.sort(key=lambda t: (t[0], t[1], t[2]))
+
+            dispatched_research = 0
+            for _, cost, tid in ranked_techs:
+                if dispatched_research >= free_research:
+                    break
+                if avail_capex < cost:
+                    continue
+                key = f"research:{tid}"
+                if self._ready(key, self.research_cooldown_sec, now):
+                    commands.append(
+                        CommandItem(
+                            cmd_id=self._cmd_id("research"),
+                            type="research_start",
+                            priority="normal",
+                            params={"tech_id": tid},
+                        )
+                    )
+                    self._mark(key, now)
+                    avail_capex -= cost
+                    dispatched_research += 1
+
         return commands
+
+    @staticmethod
+    def _parse_tech_entry(tech: Any) -> tuple[Optional[int], str, float, str]:
+        if isinstance(tech, dict):
+            raw_id = tech.get("id")
+            name = str(tech.get("name") or "")
+            cost = float(tech.get("cost") or 0.0)
+            subcat = str(tech.get("subcategory") or "")
+        else:
+            raw_id = getattr(tech, "id", None)
+            name = str(getattr(tech, "name", None) or "")
+            cost = float(getattr(tech, "cost", None) or 0.0)
+            subcat = str(getattr(tech, "subcategory", None) or "")
+        if raw_id is None:
+            return None, name, cost, subcat
+        return int(raw_id), name, max(0.0, cost), subcat
+
+    @staticmethod
+    def _classify_tech_tier(name: str, subcategory: str) -> Optional[int]:
+        text = f"{name} {subcategory}".lower()
+        if any(kw in text for kw in _TIER1_TECH_KEYWORDS):
+            return 1
+        if any(kw in text for kw in _TIER2_TECH_KEYWORDS):
+            return 2
+        if any(kw in text for kw in _TIER3_TECH_KEYWORDS):
+            return 3
+        return None
