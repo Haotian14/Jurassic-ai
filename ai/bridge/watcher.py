@@ -11,6 +11,7 @@ from typing import Callable, Optional, TypeVar
 from pydantic import BaseModel, ValidationError
 
 from .models import (
+    CatalogChunk,
     CommandAck,
     DeltaFrame,
     FastFrame,
@@ -23,6 +24,7 @@ FAST_LOG_MARKER = "[JAI_FAST] "
 DELTA_LOG_MARKER = "[JAI_DELTA] "
 MACRO_LOG_MARKER = "[JAI_MACRO] "
 MAP_LOG_MARKER = "[JAI_MAP] "
+CATALOG_LOG_MARKER = "[JAI_CATALOG] "
 STATE_LOG_MARKER = "[JURASSIC_AI_STATE] "
 ACK_LOG_MARKER = "[JURASSIC_AI_ACK] "
 
@@ -41,6 +43,7 @@ class PollResult:
     delta_frames: list[DeltaFrame] = field(default_factory=list)
     macro_frames: list[MacroFrame] = field(default_factory=list)
     map_chunks: list[MapChunk] = field(default_factory=list)
+    catalog_chunks: list[CatalogChunk] = field(default_factory=list)
     legacy_snapshots: list[GameStateSnapshot] = field(default_factory=list)
     acks: list[CommandAck] = field(default_factory=list)
 
@@ -51,6 +54,7 @@ class PollResult:
             or self.delta_frames
             or self.macro_frames
             or self.map_chunks
+            or self.catalog_chunks
             or self.legacy_snapshots
         )
 
@@ -141,6 +145,9 @@ class LogStateWatcher:
     def _parse_map(self, line: str) -> Optional[MapChunk]:
         return self._parse_marked(line, MAP_LOG_MARKER, MapChunk)
 
+    def _parse_catalog(self, line: str) -> Optional[CatalogChunk]:
+        return self._parse_marked(line, CATALOG_LOG_MARKER, CatalogChunk)
+
     def _parse_state(self, line: str) -> Optional[GameStateSnapshot]:
         return self._parse_marked(line, STATE_LOG_MARKER, GameStateSnapshot)
 
@@ -208,6 +215,11 @@ class LogStateWatcher:
                 frame = self._parse_map(line)
                 if frame is not None:
                     result.map_chunks.append(frame)
+                continue
+            if CATALOG_LOG_MARKER in line:
+                frame = self._parse_catalog(line)
+                if frame is not None:
+                    result.catalog_chunks.append(frame)
                 continue
             if ACK_LOG_MARKER in line:
                 ack = self._parse_ack(line)

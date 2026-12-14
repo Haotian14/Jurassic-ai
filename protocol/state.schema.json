@@ -2,12 +2,13 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://jurassic-ai.local/protocol/v0.2.0/state.schema.json",
   "title": "JurassicAI Protocol v0.2.0 Telemetry Frames & Legacy Snapshot",
-  "description": "Rate-split telemetry frames ([JAI_FAST], [JAI_DELTA], [JAI_MACRO], [JAI_MAP]) exported from the JWE1 ACSE Lua Mod, plus v0.1.0 [JURASSIC_AI_STATE] backward compatibility.",
+  "description": "Rate-split telemetry frames ([JAI_FAST], [JAI_DELTA], [JAI_MACRO], [JAI_MAP], [JAI_CATALOG]) exported from the JWE1 ACSE Lua Mod, plus v0.1.0 [JURASSIC_AI_STATE] backward compatibility.",
   "oneOf": [
     { "$ref": "#/$defs/fast_frame" },
     { "$ref": "#/$defs/delta_frame" },
     { "$ref": "#/$defs/macro_frame" },
     { "$ref": "#/$defs/map_chunk" },
+    { "$ref": "#/$defs/catalog_chunk" },
     { "$ref": "#/$defs/legacy_state_snapshot" }
   ],
   "$defs": {
@@ -67,6 +68,8 @@
         "is_hatchery": { "type": ["boolean", "null"] },
         "hatchery_id": { "type": ["string", "integer", "null"] },
         "hatchery_ready_count": { "type": ["integer", "null"], "minimum": 0 },
+        "hatchery_available_space": { "type": ["integer", "null"], "minimum": 0 },
+        "hatchery_incubating": { "type": ["integer", "null"], "minimum": 0 },
         "position": { "$ref": "#/$defs/vec3" }
       }
     },
@@ -80,6 +83,36 @@
         "element_type": { "type": ["string", "null"] },
         "is_under_repair": { "type": ["boolean", "null"] },
         "position": { "$ref": "#/$defs/vec3" }
+      }
+    },
+    "network_node": {
+      "type": "object",
+      "required": ["id", "network"],
+      "additionalProperties": true,
+      "properties": {
+        "id": { "type": ["string", "integer"] },
+        "network": { "type": "string" },
+        "position": { "$ref": "#/$defs/vec3" }
+      }
+    },
+    "genome_entry": {
+      "type": "object",
+      "required": ["species_id"],
+      "additionalProperties": true,
+      "properties": {
+        "species_id": { "type": "string" },
+        "percentage": { "type": "number", "minimum": 0, "maximum": 100 }
+      }
+    },
+    "tech_entry": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": true,
+      "properties": {
+        "id": { "type": ["integer", "string"] },
+        "name": { "type": ["string", "null"] },
+        "cost": { "type": ["number", "null"] },
+        "subcategory": { "type": ["string", "null"] }
       }
     },
     "contract_entry": {
@@ -121,6 +154,8 @@
       "properties": {
         "schema_version": { "type": "string", "const": "0.2.0" },
         "seq": { "type": "integer", "minimum": 0 },
+        "page": { "type": ["integer", "null"], "minimum": 0 },
+        "total_pages": { "type": ["integer", "null"], "minimum": 1 },
         "timestamp_ms": { "type": "integer", "minimum": 0 },
         "game_time_sec": { "type": ["number", "null"] },
         "is_paused": { "type": ["boolean", "null"] },
@@ -131,20 +166,11 @@
           "additionalProperties": true,
           "properties": {
             "cash": { "type": "number" },
+            "income_per_min": { "type": ["number", "null"] },
             "shelters_open": { "type": ["boolean", "null"] }
           }
         },
-        "contract_entry": {
-      "type": "object",
-      "required": ["id"],
-      "additionalProperties": true,
-      "properties": {
-        "id": { "type": ["string", "integer"] },
-        "division": { "type": ["string", "null"] },
-        "state": { "type": ["string", "null"] }
-      }
-    },
-    "weather": { "$ref": "#/$defs/weather" },
+        "weather": { "$ref": "#/$defs/weather" },
         "sabotage": { "$ref": "#/$defs/sabotage" },
         "dinosaurs": {
           "type": "array",
@@ -154,12 +180,14 @@
     },
     "delta_frame": {
       "type": "object",
-      "description": "[JAI_DELTA] 0.5 Hz buildings and broken fences telemetry frame.",
+      "description": "[JAI_DELTA] 0.5 Hz buildings, broken fences, and network nodes telemetry frame.",
       "required": ["schema_version", "seq", "buildings"],
       "additionalProperties": true,
       "properties": {
         "schema_version": { "type": "string", "const": "0.2.0" },
         "seq": { "type": "integer", "minimum": 0 },
+        "page": { "type": ["integer", "null"], "minimum": 0 },
+        "total_pages": { "type": ["integer", "null"], "minimum": 1 },
         "timestamp_ms": { "type": ["integer", "null"], "minimum": 0 },
         "buildings": {
           "type": "array",
@@ -168,6 +196,10 @@
         "broken_fences": {
           "type": "array",
           "items": { "$ref": "#/$defs/broken_fence" }
+        },
+        "network_nodes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/network_node" }
         }
       }
     },
@@ -187,6 +219,10 @@
             "island_stars": { "type": ["number", "null"], "minimum": 0, "maximum": 5 },
             "dinosaur_stars": { "type": ["number", "null"], "minimum": 0, "maximum": 5 },
             "visitor_stars": { "type": ["number", "null"], "minimum": 0, "maximum": 5 },
+            "target_prestige": { "type": ["number", "null"], "minimum": 0 },
+            "target_species": { "type": ["integer", "null"], "minimum": 0 },
+            "dino_prestige": { "type": ["number", "null"], "minimum": 0 },
+            "species_count": { "type": ["integer", "null"], "minimum": 0 },
             "dino_variety": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
             "dino_welfare": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
             "dino_visibility": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
@@ -258,6 +294,25 @@
               "type": "array",
               "items": { "type": "string" }
             },
+            "viable_genomes": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/genome_entry" }
+            },
+            "redundant_fossil_ids": {
+              "type": "array",
+              "items": { "type": ["string", "integer"] }
+            },
+            "fossil_inventory_size": { "type": ["integer", "null"], "minimum": 0 },
+            "fossil_inventory_capacity": { "type": ["integer", "null"], "minimum": 0 },
+            "free_research_teams": { "type": ["integer", "null"], "minimum": 0 },
+            "available_techs": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/tech_entry" }
+            },
+            "disease_vaccine_techs": {
+              "type": ["object", "array", "null"],
+              "additionalProperties": { "type": ["integer", "string"] }
+            },
             "offered_contracts": {
               "type": "array",
               "items": { "$ref": "#/$defs/contract_entry" }
@@ -299,6 +354,31 @@
         }
       }
     },
+    "catalog_chunk": {
+      "type": "object",
+      "description": "[JAI_CATALOG] Chunked game database catalog of buildings, network elements, and scenery.",
+      "required": ["schema_version", "chunk_index", "total_chunks"],
+      "additionalProperties": true,
+      "properties": {
+        "schema_version": { "type": "string", "const": "0.2.0" },
+        "seq": { "type": ["integer", "null"], "minimum": 0 },
+        "island_id": { "type": ["string", "null"] },
+        "chunk_index": { "type": "integer", "minimum": 0 },
+        "total_chunks": { "type": "integer", "minimum": 1 },
+        "buildings": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "elements": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "scenery": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
     "legacy_state_snapshot": {
       "type": "object",
       "description": "Legacy v0.1.0 [JURASSIC_AI_STATE] monolithic snapshot.",
@@ -326,17 +406,7 @@
           }
         },
         "power": { "type": ["object", "null"], "additionalProperties": true },
-        "contract_entry": {
-      "type": "object",
-      "required": ["id"],
-      "additionalProperties": true,
-      "properties": {
-        "id": { "type": ["string", "integer"] },
-        "division": { "type": ["string", "null"] },
-        "state": { "type": ["string", "null"] }
-      }
-    },
-    "weather": { "$ref": "#/$defs/weather" },
+        "weather": { "$ref": "#/$defs/weather" },
         "dinosaurs": { "type": "array", "items": { "$ref": "#/$defs/dinosaur" } },
         "buildings": { "type": "array", "items": { "$ref": "#/$defs/building" } },
         "alerts": { "type": "array", "items": { "type": "object", "additionalProperties": true } }

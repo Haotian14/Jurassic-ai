@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Literal, Optional
+from typing import Any, Literal, Optional, TypeVar
 
 from .models import (
     BrokenFenceState,
     BuildingState,
     CampaignState,
+    CatalogChunk,
     DeltaFrame,
     DinosaurState,
     FastFrame,
@@ -17,6 +18,7 @@ from .models import (
     GuestsState,
     MacroFrame,
     MapChunk,
+    NetworkNodeState,
     ParkState,
     PowerState,
     RatingsState,
@@ -28,6 +30,20 @@ from .models import (
 from .watcher import PollResult
 
 DefconLevel = Literal["DEFCON_GREEN", "DEFCON_RED"]
+_IdModelT = TypeVar("_IdModelT")
+
+
+def _merge_unique_by_id(pages_items: list[list[_IdModelT]]) -> list[_IdModelT]:
+    out: list[_IdModelT] = []
+    seen: set[str] = set()
+    for lst in pages_items:
+        for item in lst:
+            item_id = getattr(item, "id", None)
+            if item_id is None or item_id not in seen:
+                if item_id is not None:
+                    seen.add(item_id)
+                out.append(item)
+    return out
 
 
 @dataclass
@@ -88,6 +104,7 @@ class WorldModel:
         self.dinosaurs: list[DinosaurState] = []
         self.buildings: list[BuildingState] = []
         self.broken_fences: list[BrokenFenceState] = []
+        self.network_nodes: list[NetworkNodeState] = []
         self.ratings: Optional[RatingsState] = None
         self.guests: Optional[GuestsState] = None
         self.power: Optional[PowerState] = None
@@ -95,9 +112,20 @@ class WorldModel:
         self.campaign: Optional[CampaignState] = None
         self.alerts: list[dict] = []
         self.buildable_map: BuildableMap = BuildableMap()
+        self.catalog: dict[str, list[str]] = {
+            "buildings": [],
+            "elements": [],
+            "scenery": [],
+        }
+        self._catalog_chunks: dict[int, CatalogChunk] = {}
+        self.enclosures: dict[str, dict[str, Any]] = {}
         # Grid probes miss some roads and network obstructions. Keep exhausted
         # sites per building type until this island session ends.
         self.exhausted_sites: dict[str, list[tuple[float, float]]] = {}
+
+        # Pagination buffers per seq
+        self._pending_fast_pages: dict[int, dict[int, FastFrame]] = {}
+        self._pending_delta_pages: dict[int, dict[int, DeltaFrame]] = {}
 
         # In-flight reservations
         self._reserved_cash: dict[str, float] = {}
@@ -126,8 +154,7 @@ class WorldModel:
             return True
         return False
 
-    def apply_fast(self, frame: FastFrame, now: Optional[float] = None) -> None:
-        self._check_session_reset(frame.seq, frame.island_id)
+    def _commit_fast(self, frame: FastFrame, now: Optional[float] = None) -> None:
         self.schema_version = "0.2.0"
         self.last_fast_seq = frame.seq
         self.timestamp_ms = frame.timestamp_ms
@@ -141,17 +168,109 @@ class WorldModel:
         self.dinosaurs = list(frame.dinosaurs)
         self._refresh_defcon(now)
 
-    def apply_delta(self, frame: DeltaFrame, now: Optional[float] = None) -> None:
-        if self.last_delta_seq is not None and frame.seq < self.last_delta_seq:
-            # Delta sequence wrapped due to restart
-            self.buildings = []
-            self.broken_fences = []
+    def apply_fast(self, frame: FastFrame, now: Optional[float] = None) -> None:
+        self._check_session_reset(frame.seq, frame.island_id)
+        if frame.page is None or frame.total_pages is None or frame.total_pages <= 1:
+            self._commit_fast(frame, now=now)
+            for old_seq in [s for s in self._pending_fast_pages if s <= frame.seq]:
+                self._pending_fast_pages.pop(old_seq, None)
+            return
+
+        bucket = self._pending_fast_pages.setdefault(frame.seq, {})
+        bucket[frame.page] = frame
+        expected = max(p.total_pages or 1 for p in bucket.values())
+        if len(bucket) < expected:
+            return
+
+        ordered = [bucket[idx] for idx in sorted(bucket.keys())]
+        last = ordered[-1]
+        merged = FastFrame(
+            schema_version=last.schema_version,
+            seq=frame.seq,
+            page=None,
+            total_pages=1,
+            timestamp_ms=max(f.timestamp_ms for f in ordered),
+            game_time_sec=next(
+                (f.game_time_sec for f in reversed(ordered) if f.game_time_sec is not None),
+                None,
+            ),
+            is_paused=next(
+                (f.is_paused for f in reversed(ordered) if f.is_paused is not None),
+                None,
+            ),
+            island_id=next(
+                (f.island_id for f in ordered if f.island_id is not None),
+                None,
+            ),
+            park=(lambda p: p.model_copy(update={
+                "income_per_min": p.income_per_min if p.income_per_min is not None else next(
+                    (f.park.income_per_min for f in reversed(ordered) if f.park.income_per_min is not None),
+                    None,
+                ),
+                "shelters_open": p.shelters_open if p.shelters_open is not None else next(
+                    (f.park.shelters_open for f in reversed(ordered) if f.park.shelters_open is not None),
+                    None,
+                ),
+            }))(last.park),
+            weather=next(
+                (f.weather for f in reversed(ordered) if f.weather is not None),
+                None,
+            ),
+            sabotage=next(
+                (f.sabotage for f in reversed(ordered) if f.sabotage is not None),
+                None,
+            ),
+            dinosaurs=_merge_unique_by_id([f.dinosaurs for f in ordered]),
+        )
+        self._commit_fast(merged, now=now)
+        for old_seq in [s for s in self._pending_fast_pages if s <= frame.seq]:
+            self._pending_fast_pages.pop(old_seq, None)
+
+    def _commit_delta(self, frame: DeltaFrame, now: Optional[float] = None) -> None:
         self.last_delta_seq = frame.seq
         if frame.timestamp_ms is not None:
             self.timestamp_ms = max(self.timestamp_ms, frame.timestamp_ms)
         self.buildings = list(frame.buildings)
         self.broken_fences = list(frame.broken_fences)
+        self.network_nodes = list(frame.network_nodes)
         self._refresh_defcon(now)
+
+    def apply_delta(self, frame: DeltaFrame, now: Optional[float] = None) -> None:
+        if self.last_delta_seq is not None and frame.seq < self.last_delta_seq:
+            # Delta sequence wrapped due to restart
+            self.buildings = []
+            self.broken_fences = []
+            self.network_nodes = []
+            self._pending_delta_pages.clear()
+            self.last_delta_seq = None
+
+        if frame.page is None or frame.total_pages is None or frame.total_pages <= 1:
+            self._commit_delta(frame, now=now)
+            for old_seq in [s for s in self._pending_delta_pages if s <= frame.seq]:
+                self._pending_delta_pages.pop(old_seq, None)
+            return
+
+        bucket = self._pending_delta_pages.setdefault(frame.seq, {})
+        bucket[frame.page] = frame
+        expected = max(p.total_pages or 1 for p in bucket.values())
+        if len(bucket) < expected:
+            return
+
+        ordered = [bucket[idx] for idx in sorted(bucket.keys())]
+        ts_vals = [f.timestamp_ms for f in ordered if f.timestamp_ms is not None]
+        merged = DeltaFrame(
+            schema_version=ordered[-1].schema_version,
+            seq=frame.seq,
+            page=None,
+            total_pages=1,
+            timestamp_ms=max(ts_vals) if ts_vals else None,
+            buildings=_merge_unique_by_id([f.buildings for f in ordered]),
+            broken_fences=_merge_unique_by_id([f.broken_fences for f in ordered]),
+            network_nodes=_merge_unique_by_id([f.network_nodes for f in ordered]),
+        )
+        self._commit_delta(merged, now=now)
+        for old_seq in [s for s in self._pending_delta_pages if s <= frame.seq]:
+            self._pending_delta_pages.pop(old_seq, None)
 
     def apply_macro(self, frame: MacroFrame, now: Optional[float] = None) -> None:
         if self.last_macro_seq is not None and frame.seq < self.last_macro_seq:
@@ -218,6 +337,42 @@ class WorldModel:
             )
         self.buildable_map.chunks[chunk.chunk_index] = list(chunk.row_data)
 
+    def apply_catalog_chunk(self, chunk: CatalogChunk) -> None:
+        """Ingest a [JAI_CATALOG] chunk and update self.catalog."""
+        seq_changed = (
+            chunk.seq is not None
+            and any(c.seq is not None and c.seq != chunk.seq for c in self._catalog_chunks.values())
+        )
+        if seq_changed or (chunk.chunk_index == 0 and 0 in self._catalog_chunks):
+            self._catalog_chunks = {}
+        self._catalog_chunks[chunk.chunk_index] = chunk
+
+        buildings: list[str] = []
+        elements: list[str] = []
+        scenery: list[str] = []
+        seen_b: set[str] = set()
+        seen_e: set[str] = set()
+        seen_s: set[str] = set()
+        for idx in sorted(self._catalog_chunks.keys()):
+            c = self._catalog_chunks[idx]
+            for item in c.buildings:
+                if item not in seen_b:
+                    seen_b.add(item)
+                    buildings.append(item)
+            for item in c.elements:
+                if item not in seen_e:
+                    seen_e.add(item)
+                    elements.append(item)
+            for item in c.scenery:
+                if item not in seen_s:
+                    seen_s.add(item)
+                    scenery.append(item)
+        self.catalog = {
+            "buildings": buildings,
+            "elements": elements,
+            "scenery": scenery,
+        }
+
     def apply_legacy_snapshot(
         self, snap: GameStateSnapshot, now: Optional[float] = None
     ) -> None:
@@ -235,6 +390,7 @@ class WorldModel:
         self.dinosaurs = list(snap.dinosaurs)
         self.buildings = list(snap.buildings)
         self.broken_fences = list(snap.broken_fences)
+        self.network_nodes = list(snap.network_nodes)
         if snap.ratings is not None:
             self.ratings = snap.ratings
         if snap.guests is not None:
@@ -267,6 +423,9 @@ class WorldModel:
             changed = True
         for c in poll_result.map_chunks:
             self.apply_map_chunk(c)
+            changed = True
+        for cat in getattr(poll_result, "catalog_chunks", ()):
+            self.apply_catalog_chunk(cat)
             changed = True
         return changed
 
@@ -360,6 +519,66 @@ class WorldModel:
             self._reserved_targets.pop(k, None)
 
     # ------------------------------------------------------------------
+    # Enclosures & Spatial / Operational Queries
+    # ------------------------------------------------------------------
+
+    def register_enclosure(
+        self,
+        enclosure_id: str,
+        centroid: tuple[float, float],
+        radius_m: float,
+        theme: str = "general",
+        species: Optional[list[str]] = None,
+    ) -> None:
+        """Record a constructed enclosure footprint and theme for later planners/reflexes."""
+        self.enclosures[enclosure_id] = {
+            "id": enclosure_id,
+            "centroid": (float(centroid[0]), float(centroid[1])),
+            "radius_m": float(radius_m),
+            "theme": theme,
+            "species": list(species) if species is not None else [],
+        }
+
+    def nearest_network_node(
+        self, network: str, xz: tuple[float, float]
+    ) -> Optional[tuple[float, float]]:
+        """Return nearest (x, z) node for `network`, falling back to operational buildings for 'Path'."""
+        tx, tz = float(xz[0]), float(xz[1])
+        net_key = network.lower()
+
+        candidates: list[tuple[float, float]] = []
+        for node in self.network_nodes:
+            if node.position is not None and node.network.lower() == net_key:
+                candidates.append((float(node.position.x), float(node.position.z)))
+
+        if not candidates and net_key == "path":
+            preferred: list[tuple[float, float]] = []
+            fallback: list[tuple[float, float]] = []
+            for b in self.buildings:
+                if b.position is None:
+                    continue
+                btype = b.type.lower()
+                is_entrance = "entrance" in btype or "arrival" in btype
+                if b.is_operational is True or b.is_supplied is True or is_entrance:
+                    preferred.append((float(b.position.x), float(b.position.z)))
+                elif b.is_operational is not False and b.is_supplied is not False:
+                    fallback.append((float(b.position.x), float(b.position.z)))
+            candidates = preferred or fallback
+
+        if not candidates:
+            return None
+
+        return min(candidates, key=lambda pt: (pt[0] - tx) ** 2 + (pt[1] - tz) ** 2)
+
+    def unconnected_buildings(self) -> list[BuildingState]:
+        """Return buildings explicitly reported as not supplied/connected to the path network."""
+        return [b for b in self.buildings if b.is_supplied is False]
+
+    def unpowered_buildings(self) -> list[BuildingState]:
+        """Return buildings explicitly reported as unpowered."""
+        return [b for b in self.buildings if b.is_powered is False]
+
+    # ------------------------------------------------------------------
     # Unified Snapshot View
     # ------------------------------------------------------------------
 
@@ -396,6 +615,7 @@ class WorldModel:
             dinosaurs=list(self.dinosaurs),
             buildings=list(self.buildings),
             broken_fences=list(self.broken_fences),
+            network_nodes=list(self.network_nodes),
             ratings=self.ratings,
             guests=self.guests,
             power=self.power,

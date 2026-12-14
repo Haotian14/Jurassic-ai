@@ -14,8 +14,32 @@ def _coerce_str_id(v: Any) -> Any:
 
 
 def _coerce_str_id_list(v: Any) -> Any:
+    if v is None or (isinstance(v, dict) and not v):
+        return []
     if isinstance(v, list):
         return [str(_coerce_str_id(item)) for item in v if item is not None]
+    return v
+
+
+def _coerce_int_id_list(v: Any) -> Any:
+    if v is None or (isinstance(v, dict) and not v):
+        return []
+    if isinstance(v, list):
+        out: list[int] = []
+        for item in v:
+            if item is None or isinstance(item, bool):
+                continue
+            try:
+                out.append(int(float(item)) if isinstance(item, str) else int(item))
+            except (TypeError, ValueError):
+                continue
+        return out
+    return v
+
+
+def _coerce_empty_list(v: Any) -> Any:
+    if v is None or (isinstance(v, dict) and not v):
+        return []
     return v
 
 
@@ -103,6 +127,8 @@ class BuildingState(BaseModel):
     is_hatchery: Optional[bool] = None
     hatchery_id: Optional[str] = None
     hatchery_ready_count: Optional[int] = None
+    hatchery_available_space: Optional[int] = None
+    hatchery_incubating: Optional[int] = None
     position: Optional[Vec3] = None
 
     @field_validator("id", mode="before")
@@ -131,12 +157,29 @@ class BrokenFenceState(BaseModel):
         return _coerce_str_id(v)
 
 
+class NetworkNodeState(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    id: str
+    network: str
+    position: Optional[Vec3] = None
+
+    @field_validator("id", mode="before")
+    @classmethod
+    def _v_id(cls, v: Any) -> Any:
+        return _coerce_str_id(v)
+
+
 class RatingsState(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     island_stars: Optional[float] = None
     dinosaur_stars: Optional[float] = None
     visitor_stars: Optional[float] = None
+    target_prestige: Optional[float] = None
+    target_species: Optional[int] = None
+    dino_prestige: Optional[float] = None
+    species_count: Optional[int] = None
     dino_variety: Optional[float] = None
     dino_welfare: Optional[float] = None
     dino_visibility: Optional[float] = None
@@ -194,6 +237,36 @@ class ContractEntry(BaseModel):
         return _coerce_str_id(v)
 
 
+class GenomeEntry(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    species_id: str
+    percentage: float = 0.0
+
+    @field_validator("species_id", mode="before")
+    @classmethod
+    def _v_species_id(cls, v: Any) -> Any:
+        return str(_coerce_str_id(v)) if v is not None else v
+
+
+class TechEntry(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    id: int
+    name: Optional[str] = None
+    cost: Optional[float] = None
+    subcategory: Optional[str] = None
+
+    @field_validator("id", mode="before")
+    @classmethod
+    def _v_id(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return int(float(v))
+        if isinstance(v, float):
+            return int(v)
+        return v
+
+
 class CampaignState(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -204,25 +277,71 @@ class CampaignState(BaseModel):
     dead_dino_ids: list[str] = Field(default_factory=list)
     unlocked_islands: list[str] = Field(default_factory=list)
     available_dig_site_ids: list[str] = Field(default_factory=list)
+    viable_genomes: list[GenomeEntry] = Field(default_factory=list)
+    redundant_fossil_ids: list[int] = Field(default_factory=list)
+    fossil_inventory_size: Optional[int] = None
+    fossil_inventory_capacity: Optional[int] = None
+    free_research_teams: Optional[int] = None
+    available_techs: list[TechEntry] = Field(default_factory=list)
+    disease_vaccine_techs: dict[str, int] = Field(default_factory=dict)
     offered_contracts: list[ContractEntry] = Field(default_factory=list)
     active_contracts: list[ContractEntry] = Field(default_factory=list)
     completed_contracts: list[ContractEntry] = Field(default_factory=list)
 
-    @field_validator("junk_fossil_ids", "extractable_fossil_ids", mode="before")
+    @field_validator(
+        "junk_fossil_ids", "extractable_fossil_ids", "redundant_fossil_ids", mode="before"
+    )
     @classmethod
     def _v_int_id_lists(cls, v: Any) -> Any:
+        return _coerce_int_id_list(v)
+
+    @field_validator("dead_dino_ids", "unlocked_islands", "available_dig_site_ids", mode="before")
+    @classmethod
+    def _v_str_id_lists(cls, v: Any) -> Any:
+        return _coerce_str_id_list(v)
+
+    @field_validator(
+        "viable_genomes",
+        "available_techs",
+        "offered_contracts",
+        "active_contracts",
+        "completed_contracts",
+        mode="before",
+    )
+    @classmethod
+    def _v_object_lists(cls, v: Any) -> Any:
+        return _coerce_empty_list(v)
+
+    @field_validator("disease_vaccine_techs", mode="before")
+    @classmethod
+    def _v_disease_vaccine_techs(cls, v: Any) -> Any:
+        if v is None:
+            return {}
         if isinstance(v, list):
-            out: list[int] = []
+            out: dict[str, int] = {}
             for item in v:
-                if item is not None:
-                    out.append(int(item))
+                if isinstance(item, dict) and item.get("disease_id") is not None:
+                    tid = (
+                        item.get("tech_id")
+                        if item.get("tech_id") is not None
+                        else item.get("id")
+                    )
+                    if tid is not None and not isinstance(tid, bool):
+                        try:
+                            out[str(item["disease_id"])] = int(float(tid)) if isinstance(tid, str) else int(tid)
+                        except (TypeError, ValueError):
+                            continue
+            return out
+        if isinstance(v, dict):
+            out = {}
+            for k, val in v.items():
+                if k is not None and val is not None and not isinstance(val, bool):
+                    try:
+                        out[str(k)] = int(float(val)) if isinstance(val, str) else int(val)
+                    except (TypeError, ValueError):
+                        continue
             return out
         return v
-
-    @field_validator("dead_dino_ids", mode="before")
-    @classmethod
-    def _v_dead_dino_ids(cls, v: Any) -> Any:
-        return _coerce_str_id_list(v)
 
 
 # ---------------------------------------------------------------------------
@@ -237,6 +356,8 @@ class FastFrame(BaseModel):
 
     schema_version: Literal["0.2.0"] = "0.2.0"
     seq: int = Field(ge=0)
+    page: Optional[int] = Field(default=None, ge=0)
+    total_pages: Optional[int] = Field(default=None, ge=1)
     timestamp_ms: int = Field(ge=0)
     game_time_sec: Optional[float] = None
     is_paused: Optional[bool] = None
@@ -246,17 +367,30 @@ class FastFrame(BaseModel):
     sabotage: Optional[SabotageState] = None
     dinosaurs: list[DinosaurState] = Field(default_factory=list)
 
+    @field_validator("dinosaurs", mode="before")
+    @classmethod
+    def _v_dinosaurs(cls, v: Any) -> Any:
+        return _coerce_empty_list(v)
+
 
 class DeltaFrame(BaseModel):
-    """[JAI_DELTA] 0.5 Hz buildings & broken fences frame."""
+    """[JAI_DELTA] 0.5 Hz buildings, broken fences, and network nodes frame."""
 
     model_config = ConfigDict(extra="ignore")
 
     schema_version: Literal["0.2.0"] = "0.2.0"
     seq: int = Field(ge=0)
+    page: Optional[int] = Field(default=None, ge=0)
+    total_pages: Optional[int] = Field(default=None, ge=1)
     timestamp_ms: Optional[int] = Field(default=None, ge=0)
     buildings: list[BuildingState] = Field(default_factory=list)
     broken_fences: list[BrokenFenceState] = Field(default_factory=list)
+    network_nodes: list[NetworkNodeState] = Field(default_factory=list)
+
+    @field_validator("buildings", "broken_fences", "network_nodes", mode="before")
+    @classmethod
+    def _v_lists(cls, v: Any) -> Any:
+        return _coerce_empty_list(v)
 
 
 class MacroFrame(BaseModel):
@@ -294,6 +428,26 @@ class MapChunk(BaseModel):
     row_data: list[str] = Field(default_factory=list)
 
 
+class CatalogChunk(BaseModel):
+    """[JAI_CATALOG] Chunked game database catalog frame."""
+
+    model_config = ConfigDict(extra="allow")
+
+    schema_version: Literal["0.2.0"] = "0.2.0"
+    seq: Optional[int] = Field(default=None, ge=0)
+    island_id: Optional[str] = None
+    chunk_index: int = Field(default=0, ge=0)
+    total_chunks: int = Field(default=1, ge=1)
+    buildings: list[str] = Field(default_factory=list)
+    elements: list[str] = Field(default_factory=list)
+    scenery: list[str] = Field(default_factory=list)
+
+    @field_validator("buildings", "elements", "scenery", mode="before")
+    @classmethod
+    def _v_str_lists(cls, v: Any) -> Any:
+        return _coerce_str_id_list(v)
+
+
 # ---------------------------------------------------------------------------
 # Unified / Legacy Snapshot (v0.1.0 + v0.2.0 fused view)
 # ---------------------------------------------------------------------------
@@ -314,6 +468,7 @@ class GameStateSnapshot(BaseModel):
     dinosaurs: list[DinosaurState] = Field(default_factory=list)
     buildings: list[BuildingState] = Field(default_factory=list)
     broken_fences: list[BrokenFenceState] = Field(default_factory=list)
+    network_nodes: list[NetworkNodeState] = Field(default_factory=list)
     ratings: Optional[RatingsState] = None
     guests: Optional[GuestsState] = None
     power: Optional[PowerState] = None
@@ -352,6 +507,14 @@ CommandType = Literal[
     "contract_accept",
     "contract_collect",
     "island_switch",
+    "demolish",
+    "gate_place",
+    "dino_sell",
+    "fossil_sell_redundant",
+    "genome_modify",
+    "contract_decline",
+    "contract_cancel",
+    "probe_catalog",
 ]
 
 CommandPriority = Literal["emergency", "high", "normal", "low"]

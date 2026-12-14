@@ -86,9 +86,17 @@
             "contract_request",
             "contract_accept",
             "contract_collect",
-            "island_switch"
+            "island_switch",
+            "demolish",
+            "gate_place",
+            "dino_sell",
+            "fossil_sell_redundant",
+            "genome_modify",
+            "contract_decline",
+            "contract_cancel",
+            "probe_catalog"
           ],
-          "description": "Supported Phase 2/3/4/5/6 command types."
+          "description": "Supported Phase 2-10 command types."
         },
         "priority": {
           "type": "string",
