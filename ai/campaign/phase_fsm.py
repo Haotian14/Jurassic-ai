@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 import uuid
@@ -11,12 +12,14 @@ from typing import Literal, Optional
 
 from ..bridge.models import CommandItem, ContractEntry
 from ..bridge.world_model import WorldModel
+from .island_profiles import IslandProfile, get_island_profile
 
 CampaignPhase = Literal[
     "BOOTSTRAP",
     "POSITIVE_CASHFLOW",
     "FIVE_STAR_EXPANSION",
     "ISLAND_SWITCH_READY",
+    "PERFECT_WORLD",
 ]
 
 CAMPAIGN_ISLAND_ORDER: tuple[str, ...] = (
@@ -43,6 +46,24 @@ _HAZARDOUS_CONTRACT_TOKENS: tuple[str, ...] = (
     "sabotage",
     "close_shelter",
     "no_shelter",
+    "no_power",
+    "impossible",
+)
+
+_ESSENTIAL_BUILDING_TOKENS: tuple[str, ...] = (
+    "powerstation",
+    "powersubstation",
+    "substation",
+    "expedition",
+    "laboratory",
+    "fossilcent",
+    "research",
+    "acu",
+    "ranger",
+    "hammond",
+    "hatchery",
+    "feeder",
+    "gate",
 )
 
 
@@ -62,11 +83,16 @@ def _match_campaign_island(island_id: Optional[str]) -> Optional[str]:
     """Map an island ID (e.g. 'IslaMatanceros' or 'Matanceros') to canonical campaign name."""
     if not island_id:
         return None
-    low = island_id.strip().lower()
+    low = island_id.strip().lower().replace("ñ", "n")
     for canonical in CAMPAIGN_ISLAND_ORDER:
         if canonical.lower() in low:
             return canonical
     return None
+
+
+def _is_essential_building(btype: Optional[str], bname: Optional[str]) -> bool:
+    blob = f"{btype or ''} {bname or ''}".lower()
+    return any(tok in blob for tok in _ESSENTIAL_BUILDING_TOKENS)
 
 
 class CampaignPhaseFSM:
@@ -74,18 +100,24 @@ class CampaignPhaseFSM:
 
     Responsibilities:
       1. Island lifecycle phase transitions:
-         ``BOOTSTRAP -> POSITIVE_CASHFLOW -> FIVE_STAR_EXPANSION -> ISLAND_SWITCH_READY``
+         ``BOOTSTRAP -> POSITIVE_CASHFLOW -> FIVE_STAR_EXPANSION -> ISLAND_SWITCH_READY -> PERFECT_WORLD``
          (with austerity fallback ``FIVE_STAR_EXPANSION -> POSITIVE_CASHFLOW``).
-      2. Anti-Sabotage Division Balancer:
+      2. Island-specific openers:
+         - Tacano debt recovery (demolish non-essential starter buildings + liquidate fossils).
+         - Sorna wild dinosaur capture (``acu_tranquilize`` on roaming wild dinos).
+      3. Anti-Sabotage Division Balancer:
          - Auto-collects completed contracts (``contract_collect``).
+         - Declines/cancels hazardous contracts when reputation allows (``>= 0.45``).
          - When ``min(rep) < 0.25`` or ``max(rep) - min(rep) > 0.30``, requests a contract
            for the lowest-reputation division (``contract_request``) or accepts a safe
            offered contract for that division (``contract_accept``).
-      3. Multi-Island Progression:
+      4. Multi-Island Progression & Perfect World:
          - Tracks campaign order ``["Matanceros", "Muerta", "Tacano", "Pena", "Sorna"]``.
          - Emits ``island_switch`` when current island reaches ``target_stars``,
            next island is unlocked, and park is in ``DEFCON_GREEN``.
-      4. Crash/Restart Checkpointing:
+         - Transitions to ``PERFECT_WORLD`` when all 5 campaign islands are completed
+           (or ``perfect_world_always=True`` with ``stars >= target_stars`` and no next island).
+      5. Crash/Restart Checkpointing:
          - Persists and restores ``runtime/checkpoint.json`` (current phase, island star
            high-water marks, completed islands).
     """
@@ -99,6 +131,10 @@ class CampaignPhaseFSM:
         contract_cooldown_sec: float = 15.0,
         switch_cooldown_sec: float = 60.0,
         request_contracts: bool = True,
+        perfect_world_enabled: bool = True,
+        perfect_world_always: bool = False,
+        demolish_cooldown_sec: float = 10.0,
+        wild_capture_cooldown_sec: float = 20.0,
     ) -> None:
         self.target_stars = target_stars
         self.checkpoint_path = checkpoint_path
@@ -107,6 +143,10 @@ class CampaignPhaseFSM:
         self.contract_cooldown_sec = contract_cooldown_sec
         self.switch_cooldown_sec = switch_cooldown_sec
         self.request_contracts = request_contracts
+        self.perfect_world_enabled = perfect_world_enabled
+        self.perfect_world_always = perfect_world_always
+        self.demolish_cooldown_sec = demolish_cooldown_sec
+        self.wild_capture_cooldown_sec = wild_capture_cooldown_sec
 
         self.phase: CampaignPhase = "BOOTSTRAP"
         self.current_island: Optional[str] = None
@@ -137,6 +177,7 @@ class CampaignPhaseFSM:
             "POSITIVE_CASHFLOW",
             "FIVE_STAR_EXPANSION",
             "ISLAND_SWITCH_READY",
+            "PERFECT_WORLD",
         ):
             self.phase = phase
         if isinstance(data.get("current_island"), str):
@@ -201,6 +242,22 @@ class CampaignPhaseFSM:
         blob = " ".join(text_parts).lower()
         return not any(tok in blob for tok in _HAZARDOUS_CONTRACT_TOKENS)
 
+    def _all_campaign_islands_completed(self) -> bool:
+        completed_canon = {
+            canon
+            for item in self.completed_islands
+            if (canon := _match_campaign_island(item)) is not None
+        }
+        return all(island in completed_canon for island in CAMPAIGN_ISLAND_ORDER)
+
+    def _record_island_completed(self, island: Optional[str]) -> bool:
+        if not island:
+            return False
+        if island not in self.completed_islands:
+            self.completed_islands.append(island)
+            return True
+        return False
+
     def _update_phase(self, world: WorldModel) -> bool:
         """Advance or regress campaign phase based on WorldModel. Returns True if checkpoint state changed."""
         changed = False
@@ -244,6 +301,27 @@ class CampaignPhaseFSM:
         if self.phase == "ISLAND_SWITCH_READY":
             if stars < self.target_stars or world.is_defcon_red:
                 self.phase = "FIVE_STAR_EXPANSION"
+            else:
+                next_island = self._find_next_unlocked_island(world)
+                if next_island is None and _match_campaign_island(island) is not None:
+                    if self._record_island_completed(island):
+                        changed = True
+                if self.perfect_world_enabled and (
+                    self._all_campaign_islands_completed()
+                    or (self.perfect_world_always and next_island is None)
+                ):
+                    self.phase = "PERFECT_WORLD"
+
+        # Allow direct transition into PERFECT_WORLD on Nublar/Sandbox once campaign is complete
+        if (
+            self.perfect_world_enabled
+            and self.phase != "PERFECT_WORLD"
+            and not world.is_defcon_red
+            and island is not None
+            and ("nublar" in island.lower() or "sandbox" in island.lower())
+            and (self._all_campaign_islands_completed() or self.perfect_world_always)
+        ):
+            self.phase = "PERFECT_WORLD"
 
         if self.phase != old_phase:
             changed = True
@@ -260,9 +338,115 @@ class CampaignPhaseFSM:
             return None
         next_canonical = CAMPAIGN_ISLAND_ORDER[idx + 1]
         for unlocked in world.campaign.unlocked_islands:
-            if next_canonical.lower() in unlocked.lower():
+            if next_canonical.lower() in unlocked.lower().replace("ñ", "n"):
                 return unlocked
         return None
+
+    def _evaluate_tacano_debt_recovery(
+        self,
+        world: WorldModel,
+        profile: IslandProfile,
+        now: float,
+    ) -> list[CommandItem]:
+        """Emit demolish on non-essential buildings and liquidate fossils when in starting debt."""
+        if not profile.debt_recovery_mode or world.park is None or world.park.cash >= 0.0:
+            return []
+
+        cmds: list[CommandItem] = []
+        demolished = 0
+        for b in world.buildings:
+            if demolished >= 2:
+                break
+            if _is_essential_building(b.type, b.name):
+                continue
+            key = f"debt_demolish:{b.id}"
+            if self._ready(key, self.demolish_cooldown_sec, now):
+                cmds.append(
+                    CommandItem(
+                        cmd_id=self._cmd_id("debt-demolish"),
+                        type="demolish",
+                        priority="high",
+                        params={"target_id": b.id},
+                    )
+                )
+                self._mark(key, now)
+                demolished += 1
+
+        if world.campaign is not None:
+            for item_id in getattr(world.campaign, "junk_fossil_ids", []):
+                key = f"debt_sell_junk:{item_id}"
+                if self._ready(key, self.contract_cooldown_sec, now):
+                    cmds.append(
+                        CommandItem(
+                            cmd_id=self._cmd_id("debt-junk"),
+                            type="fossil_sell_junk",
+                            priority="high",
+                            params={"item_id": int(item_id)},
+                        )
+                    )
+                    self._mark(key, now)
+            for item_id in getattr(world.campaign, "redundant_fossil_ids", []):
+                key = f"debt_sell_redundant:{item_id}"
+                if self._ready(key, self.contract_cooldown_sec, now):
+                    cmds.append(
+                        CommandItem(
+                            cmd_id=self._cmd_id("debt-redundant"),
+                            type="fossil_sell_redundant",
+                            priority="high",
+                            params={"item_id": int(item_id)},
+                        )
+                    )
+                    self._mark(key, now)
+        return cmds
+
+    def _evaluate_wild_dino_capture(
+        self,
+        world: WorldModel,
+        profile: IslandProfile,
+        now: float,
+    ) -> list[CommandItem]:
+        """Emit acu_tranquilize on wild uncontained dinosaurs on Sorna during early phase."""
+        if not profile.wild_dino_capture:
+            return []
+        if self.phase not in ("BOOTSTRAP", "POSITIVE_CASHFLOW"):
+            return []
+
+        enclosures = getattr(world, "enclosures", None) or {}
+        cmds: list[CommandItem] = []
+        for d in world.dinosaurs:
+            if d.is_dead or d.is_sedated:
+                continue
+            uncontained = bool(d.is_escaped) or not enclosures
+            if not uncontained and d.position is not None and isinstance(enclosures, dict):
+                inside_any = False
+                for enc in enclosures.values():
+                    if not isinstance(enc, dict):
+                        continue
+                    centroid = enc.get("centroid")
+                    radius_m = float(enc.get("radius_m") or 40.0)
+                    if centroid is not None and len(centroid) >= 2:
+                        dist = math.hypot(
+                            float(d.position.x) - float(centroid[0]),
+                            float(d.position.z) - float(centroid[1]),
+                        )
+                        if dist <= radius_m + 10.0:
+                            inside_any = True
+                            break
+                uncontained = not inside_any
+
+            if uncontained:
+                key = f"wild_capture:{d.id}"
+                if self._ready(key, self.wild_capture_cooldown_sec, now):
+                    cmds.append(
+                        CommandItem(
+                            cmd_id=self._cmd_id("wild-tranq"),
+                            type="acu_tranquilize",
+                            priority="high",
+                            params={"target_id": d.id},
+                        )
+                    )
+                    self._mark(key, now)
+        return cmds
 
     # ------------------------------------------------------------------
     # Public Evaluation
@@ -273,7 +457,7 @@ class CampaignPhaseFSM:
         world: WorldModel,
         now: Optional[float] = None,
     ) -> list[CommandItem]:
-        """Evaluate WorldModel for phase transitions, anti-sabotage contracts, and island switch."""
+        """Evaluate WorldModel for phase transitions, island openers, anti-sabotage contracts, and island switch."""
         if not world.ready:
             return []
 
@@ -281,6 +465,11 @@ class CampaignPhaseFSM:
         commands: list[CommandItem] = []
 
         state_changed = self._update_phase(world)
+        profile = get_island_profile(world.island_id or self.current_island)
+
+        # Island-specific early openers (Tacano debt recovery & Sorna wild dino capture)
+        commands.extend(self._evaluate_tacano_debt_recovery(world, profile, now))
+        commands.extend(self._evaluate_wild_dino_capture(world, profile, now))
 
         campaign = world.campaign
         if campaign is not None:
@@ -298,7 +487,7 @@ class CampaignPhaseFSM:
                     )
                     self._mark(key, now)
 
-            # 2. Anti-Sabotage Division Balancer (when DEFCON_GREEN)
+            # 2. Hazardous contract pruning & Anti-Sabotage Division Balancer (when DEFCON_GREEN)
             if not world.is_defcon_red and world.reputation is not None:
                 reps: dict[str, float] = {}
                 if world.reputation.ent is not None:
@@ -307,6 +496,40 @@ class CampaignPhaseFSM:
                     reps["sci"] = float(world.reputation.sci)
                 if world.reputation.sec is not None:
                     reps["sec"] = float(world.reputation.sec)
+
+                def _rep_for(entry: ContractEntry) -> float:
+                    div = _normalize_division(entry.division)
+                    if div is not None and div in reps:
+                        return reps[div]
+                    return min(reps.values()) if reps else 0.0
+
+                for offered in campaign.offered_contracts:
+                    if not self._is_safe_contract(offered) and _rep_for(offered) >= 0.45:
+                        key = f"contract_decline:{offered.id}"
+                        if self._ready(key, self.contract_cooldown_sec, now):
+                            commands.append(
+                                CommandItem(
+                                    cmd_id=self._cmd_id("decline"),
+                                    type="contract_decline",
+                                    priority="low",
+                                    params={"mission_id": offered.id},
+                                )
+                            )
+                            self._mark(key, now)
+
+                for active in campaign.active_contracts:
+                    if not self._is_safe_contract(active) and _rep_for(active) >= 0.45:
+                        key = f"contract_cancel:{active.id}"
+                        if self._ready(key, self.contract_cooldown_sec, now):
+                            commands.append(
+                                CommandItem(
+                                    cmd_id=self._cmd_id("cancel"),
+                                    type="contract_cancel",
+                                    priority="low",
+                                    params={"mission_id": active.id},
+                                )
+                            )
+                            self._mark(key, now)
 
                 if reps:
                     lowest_div, min_rep = min(reps.items(), key=lambda kv: kv[1])
@@ -364,8 +587,7 @@ class CampaignPhaseFSM:
                 next_island = self._find_next_unlocked_island(world)
                 if next_island is not None:
                     cur = world.island_id or self.current_island
-                    if cur and cur not in self.completed_islands:
-                        self.completed_islands.append(cur)
+                    if self._record_island_completed(cur):
                         state_changed = True
                     key = f"island_switch:{next_island}"
                     if self._ready(key, self.switch_cooldown_sec, now):

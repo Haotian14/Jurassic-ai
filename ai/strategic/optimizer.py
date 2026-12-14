@@ -1,14 +1,27 @@
-"""Layer 3 StrategicOptimizer: 0.2Hz bottleneck diagnosis & 5-star expansion planner."""
+"""Layer 3 StrategicOptimizer: 0.2Hz bottleneck diagnosis, 5-star expansion & Saga orchestration."""
 
 from __future__ import annotations
 
+import math
 import time
 import uuid
-from typing import Optional
+from typing import Any, Optional
 
 from ..bridge.models import CommandItem
 from ..bridge.world_model import WorldModel
+from ..campaign.island_profiles import IslandProfile, get_island_profile
+from ..campaign.phase_fsm import CampaignPhaseFSM
+from ..layout.districts import DistrictPlanner, ParkDistricts, route_network_segments
 from ..layout.solver import Vec2, find_buildable_site
+from ..optimizer.planner import IncubationDecision, plan_next_incubation
+from ..optimizer.species_db import REAL_BUILDING_IDS, SPECIES_CATALOG
+from ..tactical.sagas import (
+    SagaRunner,
+    make_build_enclosure_saga,
+    make_connect_building_saga,
+    make_monorail_loop_saga,
+)
+from .perfect_world import PerfectWorldArchitect
 
 # JWE 1.12.4 components.buildinguicontext.lua:1508,1522,1554,2428,2501.
 # These are building identifiers. "FossilCentre" is the UI mode name.
@@ -30,12 +43,12 @@ _OPS_MATCH_TOKENS: dict[str, tuple[str, ...]] = {
 }
 
 GUEST_SERVICE_BUILDINGS: dict[str, str] = {
-    "food": "FastFood",
-    "drink": "FastFood",
-    "fun": "Arcade",
-    "shopping": "ClothesShop",
-    "toilet": "Restroom",
-    "safety": "VisitorShelter",
+    "food": REAL_BUILDING_IDS.get("fast_food", "FastFood"),
+    "drink": REAL_BUILDING_IDS.get("fast_food", "FastFood"),
+    "fun": REAL_BUILDING_IDS.get("arcade", "Arcade"),
+    "shopping": REAL_BUILDING_IDS.get("clothes_shop", "ClothesShop"),
+    "toilet": REAL_BUILDING_IDS.get("restroom", "Restroom"),
+    "safety": REAL_BUILDING_IDS.get("shelter", "VisitorShelter"),
 }
 
 
@@ -48,15 +61,15 @@ class StrategicOptimizer:
       - ``world.available_capex(emergency_cash_floor) > 0``
 
     Bottleneck priority order:
-      1. Generation deficit (capacity or outage evidence)
-         -> ``build_place("PowerStationSmall")`` at a live buildable site.
-      2. Missing essential ops buildings in ESSENTIAL_OPS_BUILDINGS
-         -> ``build_place(<building_type>)`` at a live buildable site.
-      3. Guest service coverage deficit (``food``, ``drink``, ``fun``, ``shopping``,
-         ``toilet``, ``safety`` < 0.75)
-         -> ``build_place(<guest_building>)`` for the lowest deficit at a live buildable site.
-      4. Hatchery readiness (``hatchery_ready_count > 0``)
-         -> ``hatchery_release`` for the ready hatchery.
+      0. ``PERFECT_WORLD`` phase delegation to ``PerfectWorldArchitect``.
+      1. Unconnected / unpowered / offline buildings -> ``make_connect_building_saga``.
+      2. Generation deficit -> ``build_place("PowerStationSmall")``.
+      3. Missing essential ops buildings -> ``build_place(<building_type>)``.
+      4. Storm defense (when ``profile.storm_defense_required``) -> ``StormDefenceStation``.
+      5. 5-star guest/capacity/visibility/transport deficits -> guest services, ``Hotel``,
+         ``ViewingGallery``/``ViewingPlatform``, or ``Monorail`` loop saga.
+      6. Hatchery readiness (``hatchery_ready_count > 0``) -> ``hatchery_release``.
+      7. Enclosure & incubation expansion -> ``make_build_enclosure_saga`` / ``hatchery_incubate``.
     """
 
     def __init__(
@@ -67,6 +80,9 @@ class StrategicOptimizer:
         min_clearance_m: float = 20.0,
         build_cooldown_sec: float = 30.0,
         release_cooldown_sec: float = 15.0,
+        saga_runner: Optional[SagaRunner] = None,
+        phase_fsm: Optional[CampaignPhaseFSM] = None,
+        perfect_architect: Optional[PerfectWorldArchitect] = None,
     ) -> None:
         self.eval_interval_sec = eval_interval_sec
         self.emergency_cash_floor = emergency_cash_floor
@@ -75,9 +91,16 @@ class StrategicOptimizer:
         self.build_cooldown_sec = build_cooldown_sec
         self.release_cooldown_sec = release_cooldown_sec
 
+        self.saga_runner: SagaRunner = saga_runner if saga_runner is not None else SagaRunner()
+        self.phase_fsm: CampaignPhaseFSM = phase_fsm if phase_fsm is not None else CampaignPhaseFSM()
+        self.perfect_architect: PerfectWorldArchitect = (
+            perfect_architect if perfect_architect is not None else PerfectWorldArchitect()
+        )
+
         self._last_eval_ts: Optional[float] = None
         self._cooldowns: dict[str, float] = {}
         self.last_diagnosis: Optional[str] = None
+        self._enclosure_seq: int = 1
 
     @staticmethod
     def _cmd_id(prefix: str) -> str:
@@ -100,9 +123,12 @@ class StrategicOptimizer:
             cx = sum(p[0] for p in pts) / len(pts)
             cz = sum(p[1] for p in pts) / len(pts)
             substations = [
-                b.position for b in world.buildings
-                if b.type.startswith("PowerSubStation") and b.position is not None
-                and b.is_operational and b.is_powered
+                b.position
+                for b in world.buildings
+                if b.type.startswith("PowerSubStation")
+                and b.position is not None
+                and b.is_operational
+                and b.is_powered
             ]
             if substations:
                 near = min(substations, key=lambda p: (p.x - cx) ** 2 + (p.z - cz) ** 2)
@@ -128,10 +154,11 @@ class StrategicOptimizer:
         world: WorldModel,
         building_type: str,
         priority: str = "normal",
+        preferred_xz: Optional[Vec2 | tuple[float, float]] = None,
     ) -> Optional[CommandItem]:
         site = find_buildable_site(
             buildable_map=world.buildable_map,
-            preferred_xz=self._preferred_xz(world),
+            preferred_xz=preferred_xz if preferred_xz is not None else self._preferred_xz(world),
             min_clearance_m=self.min_clearance_m,
             existing_buildings=[*world.buildings, *world.exhausted_sites.get(building_type, [])],
         )
@@ -162,8 +189,188 @@ class StrategicOptimizer:
             return True
         if any(b.is_powered is True for b in world.buildings):
             return False
-        return bool(power and power.actual_output is not None and power.desired_usage is not None
-                    and power.desired_usage > power.actual_output)
+        return bool(
+            power
+            and power.actual_output is not None
+            and power.desired_usage is not None
+            and power.desired_usage > power.actual_output
+        )
+
+    def _try_connect_offline_buildings(
+        self,
+        world: WorldModel,
+        now: float,
+    ) -> Optional[list[CommandItem]]:
+        """Fix the offline-building deadlock by routing paths & substations/pylons via SagaRunner."""
+        if self.saga_runner.has_active("connect_building"):
+            cmds = self.saga_runner.tick(world, now=now)
+            if cmds:
+                self.last_diagnosis = "saga:connect_building"
+            return cmds
+
+        unconnected_fn = getattr(world, "unconnected_buildings", None)
+        unpowered_fn = getattr(world, "unpowered_buildings", None)
+        unconnected = list(unconnected_fn()) if callable(unconnected_fn) else [
+            b for b in world.buildings if getattr(b, "is_supplied", None) is False
+        ]
+        unpowered = list(unpowered_fn()) if callable(unpowered_fn) else [
+            b for b in world.buildings if b.is_powered is False
+        ]
+
+        # Also catch buildings explicitly marked non-operational with a known position
+        by_id: dict[str, tuple[Any, bool, bool]] = {}
+        for b in unconnected:
+            by_id[b.id] = (b, True, b.is_powered is False)
+        for b in unpowered:
+            prev = by_id.get(b.id)
+            by_id[b.id] = (b, prev[1] if prev else (getattr(b, "is_supplied", None) is False), True)
+        for b in world.buildings:
+            if b.is_operational is False and b.id not in by_id:
+                by_id[b.id] = (
+                    b,
+                    getattr(b, "is_supplied", None) is not True,
+                    b.is_powered is False,
+                )
+
+        if not by_id:
+            return None
+
+        # Only skip power connection if total generation capacity itself is insufficient
+        power = world.power
+        gen_deficit = bool(
+            power and power.total_output is not None and power.desired_usage is not None
+            and power.desired_usage > power.total_output
+        )
+
+        for bid, (b, need_path, need_power) in by_id.items():
+            if b.position is None:
+                continue
+            if gen_deficit and b.type.startswith("PowerStation"):
+                continue
+            key = f"connect:{bid}"
+            if not self._ready(key, self.build_cooldown_sec, now):
+                continue
+            saga = make_connect_building_saga(
+                building_id=bid,
+                building_xz=(float(b.position.x), float(b.position.z)),
+                world=world,
+                need_path=need_path,
+                need_power=need_power,
+            )
+            if saga is not None and self.saga_runner.submit(saga):
+                self._mark(key, now)
+                self.last_diagnosis = f"bottleneck:connect_building:{bid}"
+                return self.saga_runner.tick(world, now=now)
+
+        return None
+
+    @staticmethod
+    def _has_building_type(world: WorldModel, *tokens: str) -> bool:
+        low_tokens = tuple(t.lower() for t in tokens)
+        for b in world.buildings:
+            btype = (b.type or "").lower()
+            bname = (b.name or "").lower()
+            if any(t in btype or t in bname for t in low_tokens):
+                return True
+        return False
+
+    @staticmethod
+    def _enclosure_centers(world: WorldModel) -> list[tuple[float, float, float]]:
+        out: list[tuple[float, float, float]] = []
+        enclosures = getattr(world, "enclosures", None) or {}
+        if isinstance(enclosures, dict):
+            for enc in enclosures.values():
+                if isinstance(enc, dict) and enc.get("centroid"):
+                    c = enc["centroid"]
+                    out.append((float(c[0]), float(c[1]), float(enc.get("radius_m") or 35.0)))
+        return out
+
+    def _pick_enclosure_site(
+        self,
+        world: WorldModel,
+        districts: ParkDistricts,
+        profile: IslandProfile,
+    ) -> Optional[tuple[str, list[tuple[float, float]], float, str]]:
+        existing = self._enclosure_centers(world)
+        for site in districts.enclosure_sites:
+            too_close = any(
+                math.hypot(site.center.x - cx, site.center.z - cz) < max(site.radius_m, r) * 1.4
+                for cx, cz, r in existing
+            )
+            if not too_close and len(site.vertices) >= 3:
+                return site.site_id, list(site.vertices), site.organic_curve_m, site.theme
+
+        site_pt = find_buildable_site(
+            buildable_map=world.buildable_map,
+            preferred_xz=self._preferred_xz(world),
+            min_clearance_m=max(self.min_clearance_m, 25.0),
+            existing_buildings=[*world.buildings, *[(cx, cz) for cx, cz, _ in existing]],
+        )
+        if site_pt is None:
+            return None
+        r = max(20.0, min(42.0, float(profile.enclosure_radius_m)))
+        n_sides = 6
+        verts = [
+            (
+                round(site_pt.x + r * math.cos(2.0 * math.pi * k / n_sides), 2),
+                round(site_pt.z + r * math.sin(2.0 * math.pi * k / n_sides), 2),
+            )
+            for k in range(n_sides)
+        ]
+        idx = self._enclosure_seq
+        self._enclosure_seq += 1
+        return f"ENC-{idx}", verts, 0.0, "general"
+
+    def _try_monorail_loop(
+        self,
+        world: WorldModel,
+        profile: IslandProfile,
+        now: float,
+    ) -> Optional[list[CommandItem]]:
+        if self.saga_runner.has_active("monorail_loop"):
+            return self.saga_runner.tick(world, now=now)
+        key = "build:MonorailLoop"
+        if not self._ready(key, self.build_cooldown_sec, now):
+            return None
+
+        districts = DistrictPlanner(enclosure_radius_m=profile.enclosure_radius_m).analyze(
+            world.buildable_map, world.buildings
+        )
+        ring = list(districts.monorail_ring)
+        if len(ring) < 2:
+            # Synthesize ring from guest hub + enclosure centroids + route segments
+            pts = [(districts.guest_hub_anchor.x, districts.guest_hub_anchor.z)]
+            for cx, cz, _ in self._enclosure_centers(world):
+                if math.hypot(cx - pts[-1][0], cz - pts[-1][1]) >= 42.0:
+                    pts.append((cx, cz))
+            if len(pts) >= 2:
+                routed: list[tuple[float, float]] = [pts[0]]
+                for nxt in pts[1:]:
+                    segs = route_network_segments(routed[-1], nxt, max_segment_len=95.0, buildable_map=world.buildable_map)
+                    for _s0, s1 in segs:
+                        if math.hypot(s1[0] - routed[-1][0], s1[1] - routed[-1][1]) >= 42.0:
+                            routed.append(s1)
+                ring = routed
+
+        saga = make_monorail_loop_saga(ring, world)
+        if saga is not None and self.saga_runner.submit(saga):
+            self._mark(key, now)
+            self.last_diagnosis = "bottleneck:transport->MonorailLoop"
+            return self.saga_runner.tick(world, now=now)
+        return None
+
+    @staticmethod
+    def _find_ready_hatchery(world: WorldModel) -> Optional[str]:
+        for b in world.buildings:
+            btype = (b.type or "").lower()
+            is_hatch = bool(b.is_hatchery) or "hammond" in btype or "hatchery" in btype
+            if not is_hatch or b.is_operational is False or b.is_powered is False:
+                continue
+            avail = getattr(b, "hatchery_available_space", None)
+            if avail is not None and avail <= 0:
+                continue
+            return b.hatchery_id or b.id
+        return None
 
     def evaluate(
         self,
@@ -183,30 +390,48 @@ class StrategicOptimizer:
             self.last_diagnosis = "frozen:DEFCON_RED"
             return []
 
-        if world.available_capex(self.emergency_cash_floor) <= 0.0:
+        profile: IslandProfile = get_island_profile(world.island_id)
+        cash_floor = (
+            max(self.emergency_cash_floor, profile.emergency_cash_floor)
+            if profile.island_id in ("Muerta", "Tacano", "Pena", "Sorna")
+            else self.emergency_cash_floor
+        )
+        avail_capex = world.available_capex(cash_floor)
+        if avail_capex <= 0.0:
             self.last_diagnosis = "frozen:NO_CAPEX"
             return []
 
-        # 1. Power deficit -> PowerStationSmall
+        # 0. Perfect World endgame architect delegation
+        if self.phase_fsm.phase == "PERFECT_WORLD":
+            self.last_diagnosis = "phase:PERFECT_WORLD"
+            return self.perfect_architect.evaluate(world, self.saga_runner, profile, now=now)
+
+        # 1. Connect unconnected / unpowered / offline buildings via SagaRunner (eliminates deadlock)
+        connect_cmds = self._try_connect_offline_buildings(world, now)
+        if connect_cmds:
+            return connect_cmds
+
+        # 2. Power generation deficit -> PowerStationSmall
         if self._has_power_deficit(world):
-            if any(b.type.startswith("PowerStation") and b.is_operational is False
-                   for b in world.buildings):
+            if any(
+                b.type.startswith("PowerStation") and b.is_operational is False
+                for b in world.buildings
+            ):
                 self.last_diagnosis = "waiting:power_station_offline"
                 return []
             key = "build:PowerStationSmall"
             self.last_diagnosis = "bottleneck:power_deficit"
             if self._ready(key, self.build_cooldown_sec, now):
-                cmd = self._make_build_command(world, "PowerStationSmall", priority="high")
+                cmd = self._make_build_command(
+                    world, REAL_BUILDING_IDS.get("power_small", "PowerStationSmall"), priority="high"
+                )
                 if cmd is not None:
                     self._mark(key, now)
                     return [cmd]
             return []
 
-        # 2. Missing essential ops buildings
+        # 3. Missing essential ops buildings
         for ops_type in ESSENTIAL_OPS_BUILDINGS:
-            if any(b.type == ops_type and b.is_operational is False for b in world.buildings):
-                self.last_diagnosis = f"waiting:offline:{ops_type}"
-                return []
             if not self._has_ops_building(world, ops_type):
                 key = f"build:{ops_type}"
                 if self._ready(key, self.build_cooldown_sec, now):
@@ -217,18 +442,62 @@ class StrategicOptimizer:
                         return [cmd]
                 return []
 
-        # 3. Guest service coverage deficit (< 0.75)
+        # 4. Storm defense coverage on storm-prone islands (Muerta, Pena, Sorna, Nublar)
+        storm_bldg = REAL_BUILDING_IDS.get("storm_defense", "StormDefenceStation")
+        if profile.storm_defense_required and not self._has_building_type(
+            world, "stormdefencestation", "stormdefensestation"
+        ):
+            key = f"build:{storm_bldg}"
+            if self._ready(key, self.build_cooldown_sec, now):
+                cmd = self._make_build_command(world, storm_bldg, priority="high")
+                if cmd is not None:
+                    self.last_diagnosis = f"bottleneck:storm_defense:{storm_bldg}"
+                    self._mark(key, now)
+                    return [cmd]
+
+        # 5. Guest service & 5-star rating bottleneck deficits
         if world.ratings is not None and (world.guests is None or world.guests.total != 0):
             deficits: list[tuple[float, str, str]] = []
             for metric, building_type in GUEST_SERVICE_BUILDINGS.items():
                 val = getattr(world.ratings, metric, None)
                 if val is not None and val < self.guest_service_threshold:
                     deficits.append((float(val), metric, building_type))
+
+            cap_val = getattr(world.ratings, "capacity", None)
+            if cap_val is not None and float(cap_val) < 0.75:
+                deficits.append((float(cap_val), "capacity", REAL_BUILDING_IDS.get("hotel", "Hotel")))
+
+            vis_val = getattr(world.ratings, "dino_visibility", None)
+            if vis_val is not None and float(vis_val) < 0.75:
+                vis_btype = (
+                    REAL_BUILDING_IDS.get("viewing_platform", "ViewingPlatform")
+                    if self._has_building_type(world, "viewinggallery")
+                    else REAL_BUILDING_IDS.get("viewing_gallery", "ViewingGallery")
+                )
+                deficits.append((float(vis_val), "dino_visibility", vis_btype))
+
+            trans_val = getattr(world.ratings, "transport", None)
+            if trans_val is not None and float(trans_val) < 0.70:
+                deficits.append((float(trans_val), "transport", "MonorailLoop"))
+
             deficits.sort(key=lambda t: t[0])
             for val, metric, building_type in deficits:
+                if metric == "transport":
+                    mono_cmds = self._try_monorail_loop(world, profile, now)
+                    if mono_cmds:
+                        return mono_cmds
+                    continue
+
                 key = f"build:{building_type}"
                 if self._ready(key, self.build_cooldown_sec, now):
-                    cmd = self._make_build_command(world, building_type, priority="normal")
+                    pref_xz: Optional[Vec2 | tuple[float, float]] = None
+                    if metric == "dino_visibility":
+                        centers = self._enclosure_centers(world)
+                        if centers:
+                            pref_xz = (centers[0][0], centers[0][1])
+                    cmd = self._make_build_command(
+                        world, building_type, priority="normal", preferred_xz=pref_xz
+                    )
                     if cmd is not None:
                         self.last_diagnosis = (
                             f"bottleneck:guest_service:{metric}={val:.2f}->{building_type}"
@@ -236,7 +505,7 @@ class StrategicOptimizer:
                         self._mark(key, now)
                         return [cmd]
 
-        # 4. Hatchery readiness -> hatchery_release
+        # 6. Hatchery readiness -> hatchery_release
         for b in world.buildings:
             if (b.hatchery_ready_count or 0) > 0:
                 hid = b.hatchery_id or b.id
@@ -252,6 +521,92 @@ class StrategicOptimizer:
                             params={"hatchery_id": hid},
                         )
                     ]
+
+        # 7. Active build_enclosure saga progression or new enclosure / incubation planning
+        if self.saga_runner.has_active("build_enclosure"):
+            saga_cmds = self.saga_runner.tick(world, now=now)
+            if saga_cmds:
+                self.last_diagnosis = "saga:build_enclosure"
+                return saga_cmds
+
+        decision: Optional[IncubationDecision] = plan_next_incubation(
+            world,
+            budget=avail_capex,
+            max_comfort_threshold=0.65,
+            perfect_world=False,
+        )
+        if decision is not None:
+            spec = SPECIES_CATALOG.get(decision.species_id)
+            if decision.needs_new_enclosure:
+                key = f"build:enclosure:{decision.species_id}"
+                if self._ready(key, self.build_cooldown_sec, now):
+                    districts = DistrictPlanner(
+                        enclosure_radius_m=profile.enclosure_radius_m
+                    ).analyze(world.buildable_map, world.buildings)
+                    picked = self._pick_enclosure_site(world, districts, profile)
+                    if picked is not None:
+                        enc_id, vertices, curve_m, site_theme = picked
+                        feeder_type = (
+                            REAL_BUILDING_IDS.get("carnivore_feeder", "CarnivoreFeeder")
+                            if (spec is not None and spec.diet == "carnivore")
+                            else REAL_BUILDING_IDS.get("herbivore_feeder", "HerbivoreFeeder")
+                        )
+                        saga = make_build_enclosure_saga(
+                            enclosure_id=f"{enc_id}-{decision.species_id}",
+                            vertices=vertices,
+                            world=world,
+                            theme=decision.theme or site_theme,
+                            wall_element=profile.preferred_wall_element,
+                            curve_offset_m=curve_m,
+                            feeder_type=feeder_type,
+                            build_gallery=True,
+                            build_hatchery=True,
+                        )
+                        saga.metadata["species"] = [decision.species_id]
+                        if self.saga_runner.submit(saga):
+                            self._mark(key, now)
+                            self.last_diagnosis = f"bottleneck:new_enclosure:{decision.species_id}"
+                            return self.saga_runner.tick(world, now=now)
+            else:
+                hid = self._find_ready_hatchery(world)
+                key = f"incubate:{decision.species_id}"
+                if hid is not None and self._ready(key, self.release_cooldown_sec, now):
+                    self._mark(key, now)
+                    self.last_diagnosis = f"bottleneck:incubate:{decision.species_id}"
+                    out_cmds: list[CommandItem] = []
+                    if decision.apply_genetics:
+                        out_cmds.append(
+                            CommandItem(
+                                cmd_id=self._cmd_id("strat-gene"),
+                                type="genome_modify",
+                                priority="normal",
+                                params={
+                                    "species_id": decision.species_id,
+                                    "apply_cosmetic": True,
+                                    "apply_rating_genes": True,
+                                },
+                            )
+                        )
+                    out_cmds.append(
+                        CommandItem(
+                            cmd_id=self._cmd_id("strat-inc"),
+                            type="hatchery_incubate",
+                            priority="normal",
+                            params={
+                                "hatchery_id": hid,
+                                "species_id": decision.species_id,
+                                "count": decision.count,
+                            },
+                        )
+                    )
+                    return out_cmds
+
+        # 8. Advance any remaining active sagas
+        if self.saga_runner.has_active():
+            saga_cmds = self.saga_runner.tick(world, now=now)
+            if saga_cmds:
+                self.last_diagnosis = "saga:active"
+                return saga_cmds
 
         self.last_diagnosis = "nominal"
         return []

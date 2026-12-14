@@ -1,4 +1,4 @@
-"""Jurassic-ai CLI: live monitor, Phase 4 Copilot, Phase 5 Autonomous 5-Star Brain, & live builder."""
+"""Jurassic-ai CLI: live monitor, Phase 4 Copilot, Phase 5-10 Autonomous Brain & Perfect World Architect."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from .layout.solver import DEFAULT_NETWORK_ELEMENTS, IndustrialLayoutSolver
 from .optimizer.planner import plan_cohabitation_park, rank_species_by_roi
 from .strategic.optimizer import StrategicOptimizer
 from .tactical.executor import TacticalExecutor
+from .tactical.sagas import SagaRunner
 
 
 def parse_xz(value: str) -> tuple[float, float]:
@@ -169,6 +170,66 @@ def run_probe_map(
         )
 
 
+def run_probe_catalog(
+    watcher: LogStateWatcher,
+    dispatcher: CommandDispatcher,
+    timeout: float = 12.0,
+) -> None:
+    watcher.seek_to_end()
+    world = WorldModel()
+    item = CommandItem(
+        cmd_id=f"probe-catalog-{uuid.uuid4().hex[:6]}",
+        type="probe_catalog",
+        priority="high",
+        params={},
+    )
+    batch = dispatcher.send([item])
+    print(
+        f"[Jurassic-ai] Sent probe_catalog (batch={batch.batch_id}), waiting for [JAI_CATALOG] chunks..."
+    )
+    deadline = time.monotonic() + timeout
+    ack_seen = False
+    seen_chunks: set[int] = set()
+    total_chunks: Optional[int] = None
+    while time.monotonic() < deadline:
+        res = watcher.poll_frames()
+        world.apply_poll_result(res)
+        for chunk in getattr(res, "catalog_chunks", []) or []:
+            seen_chunks.add(chunk.chunk_index)
+            total_chunks = max(total_chunks or 0, chunk.total_chunks)
+        for ack in res.acks:
+            if ack.batch_id == batch.batch_id:
+                print(format_ack(ack))
+                dispatcher.retire(batch.batch_id)
+                ack_seen = True
+        if total_chunks is not None and len(seen_chunks) >= total_chunks:
+            dispatcher.retire(batch.batch_id)
+            catalog = getattr(world, "catalog", None) or {}
+            bldgs = catalog.get("buildings", [])
+            elems = catalog.get("elements", [])
+            scen = catalog.get("scenery", [])
+            print(
+                f"[Jurassic-ai] Received catalog ({len(seen_chunks)}/{total_chunks} chunks): "
+                f"buildings={len(bldgs)}, elements={len(elems)}, scenery={len(scen)}"
+            )
+            if bldgs:
+                print(f"  Buildings: {', '.join(bldgs[:16])}{' ...' if len(bldgs) > 16 else ''}")
+            if elems:
+                print(f"  Elements:  {', '.join(elems[:16])}{' ...' if len(elems) > 16 else ''}")
+            if scen:
+                print(f"  Scenery:   {', '.join(scen[:16])}{' ...' if len(scen) > 16 else ''}")
+            return
+        time.sleep(0.2)
+
+    if not ack_seen:
+        dispatcher.retire(batch.batch_id)
+        print(f"[Jurassic-ai] Timeout ({timeout}s) waiting for Ack and [JAI_CATALOG] chunks.")
+    else:
+        print(
+            f"[Jurassic-ai] Timeout ({timeout}s): received {len(seen_chunks)}/{total_chunks or '?'} catalog chunks."
+        )
+
+
 def send_and_wait_ack(
     watcher: LogStateWatcher,
     dispatcher: CommandDispatcher,
@@ -198,7 +259,7 @@ def build_arg_parser(default_cmd_file: Optional[Path] = None) -> argparse.Argume
         repo_root = Path(__file__).resolve().parent.parent
         default_cmd_file = repo_root / "runtime" / "command.json"
 
-    parser = argparse.ArgumentParser(description="Jurassic-ai Phase 6 Bridge, Builder & Autonomous Brain")
+    parser = argparse.ArgumentParser(description="Jurassic-ai Bridge, Builder & Autonomous Brain")
     parser.add_argument("--log-file", type=Path, default=DEFAULT_JWE_LOG)
     parser.add_argument("--command-file", type=Path, default=default_cmd_file)
     parser.add_argument("--interval", type=float, default=0.25)
@@ -211,11 +272,23 @@ def build_arg_parser(default_cmd_file: Optional[Path] = None) -> argparse.Argume
     parser.add_argument(
         "--autonomous",
         action="store_true",
-        help="Run Phase 6 automation on fresh telemetry",
+        help="Run autonomous campaign & 5-star/Perfect-World brain on fresh telemetry",
     )
     parser.add_argument("--duration", type=float, help="Stop monitoring or automation after N seconds")
     parser.add_argument("--request-contracts", action="store_true",
                         help="Allow autonomous contract requests (may pause JWE1 for a modal)")
+    parser.add_argument(
+        "--perfect-world",
+        action="store_true",
+        help="Transition current island into PERFECT_WORLD mode after reaching target stars (when no next island)",
+    )
+    parser.add_argument(
+        "--perfect-island",
+        type=str,
+        default=None,
+        metavar="ISLAND_ID",
+        help="Target island ID for Perfect World mode (e.g. Nublar); switches to it if needed",
+    )
     parser.add_argument("--network", choices=DEFAULT_NETWORK_ELEMENTS, help="Place a segment using --from and --to")
     parser.add_argument("--brush", choices=("forest", "water"), help="Apply a terrain brush at --pos")
     parser.add_argument("--radius", type=float, default=10.0)
@@ -279,6 +352,11 @@ def build_arg_parser(default_cmd_file: Optional[Path] = None) -> argparse.Argume
         action="store_true",
         help="Request buildable area map via probe_buildable_map and print summary",
     )
+    parser.add_argument(
+        "--probe-catalog",
+        action="store_true",
+        help="Request live JWE1 catalog via probe_catalog and print summary",
+    )
     parser.add_argument("--step-m", type=float, default=20.0, help="Grid sampling step (meters) for --probe-map / --autonomous")
     parser.add_argument("--timeout", type=float, default=8.0, help="Ack wait timeout for --ping / --cmd / --build / --fence / --probe-map")
     parser.add_argument("--plan", action="store_true", help="Generate optimal 5-star cohabitation & industrial layout plan")
@@ -338,6 +416,14 @@ def main() -> None:
             watcher=watcher,
             dispatcher=dispatcher,
             step_m=args.step_m,
+            timeout=max(args.timeout, 12.0),
+        )
+        return
+
+    if args.probe_catalog:
+        run_probe_catalog(
+            watcher=watcher,
+            dispatcher=dispatcher,
             timeout=max(args.timeout, 12.0),
         )
         return
@@ -430,16 +516,31 @@ def main() -> None:
         return
 
     active_ai = bool(args.copilot or args.autonomous)
+    if args.perfect_island and not active_ai:
+        item = CommandItem(
+            cmd_id=f"cli-perfect-switch-{uuid.uuid4().hex[:6]}",
+            type="island_switch",
+            priority="high",
+            params={"island_id": args.perfect_island},
+        )
+        send_and_wait_ack(watcher, dispatcher, item, timeout=args.timeout)
+        return
+
     world = WorldModel()
     if active_ai:
         watcher.seek_to_end()
     session = None
     executor = None
+    saga_runner: Optional[SagaRunner] = None
+    phase_fsm: Optional[CampaignPhaseFSM] = None
+    strategic_opt: Optional[StrategicOptimizer] = None
+    next_probe = 0.0
+    next_perfect_switch = 0.0
     last_fast = None
     deadline = time.monotonic() + args.duration if args.duration is not None else None
 
     if args.autonomous:
-        mode = "PHASE 6 AUTONOMOUS (Emergency + Tactical Jitter + Campaign + Layer 2 PhaseFSM + Layer 3 StrategicOptimizer)"
+        mode = "AUTONOMOUS (Emergency + Tactical Jitter + SagaRunner + Campaign + PhaseFSM + StrategicOptimizer + PerfectWorld)"
     elif args.copilot:
         mode = "PHASE 4 AI COPILOT (WorldModel + EmergencyFSM + TacticalExecutor + CampaignAutomation)"
     else:
@@ -459,12 +560,23 @@ def main() -> None:
                 fsm = EmergencyReflexFSM()
                 campaign_ctrl = CampaignAutomationController()
                 if args.autonomous:
+                    saga_runner = SagaRunner(world=world)
+                    register_fn = getattr(executor, "register_ack_listener", None)
+                    if callable(register_fn):
+                        register_fn(saga_runner.handle_ack)
                     phase_fsm = CampaignPhaseFSM(
                         checkpoint_path=repo_root / "runtime" / "checkpoint.json",
                         request_contracts=args.request_contracts,
+                        perfect_world_enabled=True,
+                        perfect_world_always=bool(args.perfect_world or args.perfect_island),
                     )
-                    strategic_opt = StrategicOptimizer(min_clearance_m=35.0)
+                    strategic_opt = StrategicOptimizer(
+                        min_clearance_m=35.0,
+                        saga_runner=saga_runner,
+                        phase_fsm=phase_fsm,
+                    )
                     next_probe = now
+                    next_perfect_switch = now
             if res.fast_frames or res.legacy_snapshots:
                 last_fast = now
             live = last_fast is not None and now - last_fast < 3.0 and not world.is_paused
@@ -473,6 +585,8 @@ def main() -> None:
                 if executor is not None:
                     fsm.handle_ack(ack)
                     executor.handle_ack(ack)
+                    if saga_runner is not None and not callable(getattr(executor, "register_ack_listener", None)):
+                        saga_runner.handle_ack(ack)
 
             if updated:
                 snap = world.to_snapshot()
@@ -482,7 +596,23 @@ def main() -> None:
                     if executor is not None and live:
                         executor.enqueue_many(fsm.evaluate(snap))
                         executor.enqueue_many(campaign_ctrl.evaluate(world))
-                        if args.autonomous:
+                        if args.autonomous and phase_fsm is not None and strategic_opt is not None and saga_runner is not None:
+                            if (
+                                args.perfect_island
+                                and world.island_id
+                                and args.perfect_island.lower() not in world.island_id.lower()
+                                and not world.is_defcon_red
+                                and now >= next_perfect_switch
+                            ):
+                                executor.enqueue(
+                                    CommandItem(
+                                        cmd_id=f"perfect-switch-{uuid.uuid4().hex[:6]}",
+                                        type="island_switch",
+                                        priority="low",
+                                        params={"island_id": args.perfect_island},
+                                    )
+                                )
+                                next_perfect_switch = now + 60.0
                             if not world.buildable_map.is_complete and now >= next_probe:
                                 executor.enqueue(CommandItem(
                                     cmd_id=f"startup-map-{uuid.uuid4().hex[:6]}",
@@ -492,9 +622,11 @@ def main() -> None:
                                 next_probe = now + 12.0
                             if world.last_macro_seq is not None and world.last_delta_seq is not None:
                                 executor.enqueue_many(phase_fsm.evaluate(world))
+                                executor.enqueue_many(saga_runner.tick(world, now=now))
                                 if world.buildable_map.is_complete:
                                     previous = strategic_opt.last_diagnosis
                                     executor.enqueue_many(strategic_opt.evaluate(world))
+                                    executor.enqueue_many(saga_runner.tick(world, now=now))
                                     if previous != strategic_opt.last_diagnosis:
                                         print(f"[Strategic] {strategic_opt.last_diagnosis}", flush=True)
 
