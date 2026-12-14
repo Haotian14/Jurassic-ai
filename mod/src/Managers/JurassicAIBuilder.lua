@@ -5,14 +5,19 @@
 --  Implements frame-driven tick state machines (ZERO coroutine.yield)
 --  serialized behind `not api.undo.IsBusy()` for:
 --    1. build_place    (BuildFoundation + SnapAndHeightSample + Flatten)
---    2. fence_place    (JunctionFoundation + ConnectionFoundation on "Wall")
---    3. network_place  (JunctionFoundation + ConnectionFoundation on Wall/Path/Power)
---    4. terrain_brush  (HybridTerrain forest/water/remove_water/flatten)
+--    2. gate_place     (BuildFoundation + FindBestBuildFoundationSetup)
+--    3. fence_place    (JunctionFoundation + ConnectionFoundation on "Wall")
+--    4. network_place  (JunctionFoundation + ConnectionFoundation on Wall/Path/Power/Monorail/Gyro/Tour)
+--    5. demolish       (BuildDestroyChanges + DestroyFoundation/BuildReplacementFoundation)
+--    6. terrain_brush  (HybridTerrain forest/shrub/clear_forest/water/remove_water/flatten/smooth/paint_*)
 --
 --  All Cobra / JWE1 1.12.4 APIs verified in docs/research/01_auto_build.md.
 -----------------------------------------------------------------------
 local global   = _G
 local api      = global.api
+local pairs    = global.pairs
+local ipairs   = global.ipairs
+local next     = global.next
 local type     = global.type
 local tostring = global.tostring
 local tonumber = global.tonumber
@@ -34,35 +39,62 @@ local DEFAULT_GRADIENT_DEG     = 25
 local DEFAULT_FLATTEN_MARGIN_M = 60
 
 local NETWORK_SNAP_RADIUS = {
-    Wall  = 4,
-    Path  = 2,
-    Power = 8,
+    Wall     = 4,
+    Path     = 2,
+    Power    = 8,
+    Monorail = 2,
+    Gyro     = 2,
+    Tour     = 2,
 }
 
 local NETWORK_DEFAULT_WIDTH = {
-    Wall  = 1.0,
-    Path  = 12.0,
-    Power = 1.0,
+    Wall     = 1.0,
+    Path     = 12.0,
+    Power    = 1.0,
+    Monorail = 4.0,
+    Gyro     = 4.0,
+    Tour     = 4.0,
 }
 
 local NETWORK_DEFAULT_ELEMENT = {
-    Wall  = "WireElement",
-    Path  = "FlatFancyPathElement",
-    Power = "PylonElement",
+    Wall     = "WireElement",
+    Path     = "FlatFancyPathElement",
+    Power    = "PylonElement",
+    Monorail = "MonorailTrackElement",
+    Gyro     = "GyroTrackElement",
+    Tour     = "TourTrackElement",
+}
+
+local VALID_NETWORKS = {
+    Wall     = true,
+    Path     = true,
+    Power    = true,
+    Monorail = true,
+    Gyro     = true,
+    Tour     = true,
 }
 
 local ASYNC_COMMANDS = {
     build_place   = true,
+    gate_place    = true,
     fence_place   = true,
     network_place = true,
+    demolish      = true,
     terrain_brush = true,
 }
 
 local VALID_BRUSH_TYPES = {
     forest       = true,
+    shrub        = true,
+    clear_forest = true,
     water        = true,
     remove_water = true,
     flatten      = true,
+    smooth       = true,
+    paint_sand   = true,
+    paint_rock   = true,
+    paint_dirt   = true,
+    paint_grass  = true,
 }
 
 -----------------------------------------------------------------------
@@ -105,6 +137,14 @@ local function _ReadVec3Coords(v)
         return x, y, z
     end
     return nil, nil, nil
+end
+
+local function _Vec3ToTable(v)
+    local x, y, z = _ReadVec3Coords(v)
+    if x and y and z then
+        return { x = x, y = y, z = z }
+    end
+    return nil
 end
 
 -- Transform a world-space XZ tangent vector into a junction's local XZ space
@@ -281,14 +321,14 @@ end
 -----------------------------------------------------------------------
 -- Internal Job Completion & Failure Helpers
 -----------------------------------------------------------------------
-JurassicAIBuilder._FinishJob = function(self, job, worldAPIs, onComplete, status, errCode, msg)
+JurassicAIBuilder._FinishJob = function(self, job, worldAPIs, onComplete, status, errCode, msg, entityId, actualPos)
     if job.canAdaptReset and worldAPIs and worldAPIs.civileng and worldAPIs.civileng.SetCanAdaptNetworks then
         pcall(function() worldAPIs.civileng:SetCanAdaptNetworks(false) end)
         job.canAdaptReset = false
     end
     self._activeJob = nil
     if type(onComplete) == "function" then
-        pcall(onComplete, job.batch_id, job.cmd_id, status, errCode, msg)
+        pcall(onComplete, job.batch_id, job.cmd_id, status, errCode, msg, entityId, actualPos)
     end
 end
 
@@ -337,9 +377,12 @@ end
 -----------------------------------------------------------------------
 -- Step 1: Validate & Begin Job (INSTANTIATE or PREPARE_PREVIEW)
 -----------------------------------------------------------------------
-JurassicAIBuilder._StartBuildPlace = function(self, job, worldAPIs, onComplete)
+JurassicAIBuilder._StartBuildPlace = function(self, job, worldAPIs, onComplete, sDefaultBuilding)
     local params = job.params
     local sBuilding = tostring(params.building_type or "")
+    if #sBuilding == 0 and type(sDefaultBuilding) == "string" and #sDefaultBuilding > 0 then
+        sBuilding = sDefaultBuilding
+    end
     if #sBuilding == 0 then
         self:_FinishJob(job, worldAPIs, onComplete, "rejected", "INVALID_BUILDING_TYPE", "Missing building_type")
         return
@@ -400,6 +443,63 @@ JurassicAIBuilder._StartBuildPlace = function(self, job, worldAPIs, onComplete)
     job.stateTime         = 0.0
 end
 
+JurassicAIBuilder._StartDemolish = function(self, job, worldAPIs, onComplete)
+    local params = job.params
+    local nTarget = tonumber(params.target_id)
+    if not nTarget then
+        self:_FinishJob(job, worldAPIs, onComplete, "rejected", "INVALID_TARGET", "Missing numeric target_id")
+        return
+    end
+    if not worldAPIs.civileng or not worldAPIs.civileng.BuildDestroyChanges or not worldAPIs.editors then
+        self:_FinishJob(job, worldAPIs, onComplete, "unsupported", "NO_DEMOLISH_APIS", "civileng:BuildDestroyChanges or editors unavailable")
+        return
+    end
+    if not api or not api.entity or not api.undo then
+        self:_FinishJob(job, worldAPIs, onComplete, "unsupported", "NO_ENGINE_APIS", "api.entity or api.undo unavailable")
+        return
+    end
+
+    if worldAPIs.building and worldAPIs.building.IsBuilding and worldAPIs.building.CanDeleteBuilding then
+        local bIsBldg = _SafeCall(function() return worldAPIs.building:IsBuilding(nTarget) end) == true
+        if bIsBldg then
+            local bCanDel = _SafeCall(function() return worldAPIs.building:CanDeleteBuilding(nTarget) end) == true
+            if not bCanDel then
+                self:_FinishJob(job, worldAPIs, onComplete, "rejected", "CANNOT_DELETE_BUILDING", "Building cannot be deleted: " .. tostring(nTarget))
+                return
+            end
+        end
+    end
+
+    local targetPos = nil
+    if api.transform and api.transform.CalculateWorldPosition then
+        local vPos = _SafeCall(function() return api.transform.CalculateWorldPosition(nTarget) end)
+        targetPos = _Vec3ToTable(vPos)
+    end
+
+    local token, tokErr = _SafeCall(function()
+        return api.entity.CreateRequestCompletionToken()
+    end)
+    if not token then
+        self:_FinishJob(job, worldAPIs, onComplete, "error", "BUILD_FAILED", "CreateRequestCompletionToken failed: " .. tostring(tokErr))
+        return
+    end
+
+    local tChanges, chErr = _SafeCall(function()
+        return worldAPIs.civileng:BuildDestroyChanges(nTarget, token)
+    end)
+    if not tChanges then
+        self:_FinishJob(job, worldAPIs, onComplete, "error", "BUILD_FAILED", "BuildDestroyChanges failed: " .. tostring(chErr))
+        return
+    end
+
+    job.targetId        = nTarget
+    job.targetPos       = targetPos
+    job.destroyChanges  = tChanges
+    job.completionToken = token
+    job.state           = "WAIT_INSTANTIATE"
+    job.stateTime       = 0.0
+end
+
 JurassicAIBuilder._StartNetworkPlace = function(self, job, worldAPIs, onComplete)
     local params = job.params
     local sNetwork = params.network
@@ -442,6 +542,10 @@ JurassicAIBuilder._StartNetworkPlace = function(self, job, worldAPIs, onComplete
     local dbNet, dbElem, dbWidth = _LookupPathElementData(sRawElem)
     if (params.network == nil or params.network == "") and type(dbNet) == "string" and #dbNet > 0 then
         sNetwork = dbNet
+    end
+    if not VALID_NETWORKS[sNetwork] then
+        self:_FinishJob(job, worldAPIs, onComplete, "rejected", "INVALID_NETWORK", "Unsupported network: " .. tostring(sNetwork))
+        return
     end
     local sElement = (type(dbElem) == "string" and #dbElem > 0) and dbElem or sRawElem
     local nWidth   = (dbWidth and dbWidth > 0) and dbWidth or (NETWORK_DEFAULT_WIDTH[sNetwork] or 1.0)
@@ -527,8 +631,28 @@ JurassicAIBuilder._StartNetworkPlace = function(self, job, worldAPIs, onComplete
     local ux = dx / dist
     local uz = dz / dist
     local ctrlLen = math.max(0.5, dist / 3.0)
-    local startCtrl = _WorldXZToLocalVec2(self._Vector2, startTransQ, ux * ctrlLen, uz * ctrlLen)
-    local endCtrl   = _WorldXZToLocalVec2(self._Vector2, endTransQ, -ux * ctrlLen, -uz * ctrlLen)
+
+    local startCtrl, endCtrl
+    local pStartCtrl = params.start_ctrl
+    local pEndCtrl   = params.end_ctrl
+    if type(pStartCtrl) == "table" and tonumber(pStartCtrl.x) ~= nil and tonumber(pStartCtrl.z) ~= nil
+        and type(pEndCtrl) == "table" and tonumber(pEndCtrl.x) ~= nil and tonumber(pEndCtrl.z) ~= nil then
+        startCtrl = _WorldXZToLocalVec2(self._Vector2, startTransQ, tonumber(pStartCtrl.x), tonumber(pStartCtrl.z))
+        endCtrl   = _WorldXZToLocalVec2(self._Vector2, endTransQ, tonumber(pEndCtrl.x), tonumber(pEndCtrl.z))
+    else
+        local nCurveOffset = tonumber(params.curve_offset_m) or 0.0
+        local bulge = 0.0
+        if nCurveOffset ~= 0.0 and sNetwork ~= "Power" then
+            -- Cubic Bezier midpoint bulge at t=0.5 is (3/4)*beta along perpendicular (-uz, ux)
+            bulge = (4.0 / 3.0) * nCurveOffset
+        end
+        local swx = ux * ctrlLen + (-uz) * bulge
+        local swz = uz * ctrlLen + ux * bulge
+        local ewx = -ux * ctrlLen + (-uz) * bulge
+        local ewz = -uz * ctrlLen + ux * bulge
+        startCtrl = _WorldXZToLocalVec2(self._Vector2, startTransQ, swx, swz)
+        endCtrl   = _WorldXZToLocalVec2(self._Vector2, endTransQ, ewx, ewz)
+    end
 
     job.sNetwork       = sNetwork
     job.sElement       = sElement
@@ -698,6 +822,18 @@ JurassicAIBuilder._StartTerrainBrush = function(self, job, worldAPIs, onComplete
             local maskCL = gt:CreateQuarterResMaskChangeList()
             gt:SetQuarterResMaskChangeList(hybridChangeList, maskCL)
             gt:AddDefaultNatureDraw(maskCL, vPosXZ, radius, strength, 0, 1)
+        elseif sBrush == "shrub" then
+            local maskCL = gt:CreateQuarterResMaskChangeList()
+            gt:SetQuarterResMaskChangeList(hybridChangeList, maskCL)
+            gt:AddQuarterResMaskDrawWithBoundedBrush(maskCL, vPosXZ, radius, strength, 0, 0.4941176, gt.Nature)
+        elseif sBrush == "clear_forest" then
+            local maskCL = gt:CreateQuarterResMaskChangeList()
+            gt:SetQuarterResMaskChangeList(hybridChangeList, maskCL)
+            for _, nMask in ipairs({gt.Nature, gt.CoastalNature, gt.CragNature, gt.VibrantNature}) do
+                if nMask ~= nil then
+                    gt:AddQuarterResMaskDrawWithBoundedBrush(maskCL, vPosXZ, radius, -strength, 0, 1, nMask)
+                end
+            end
         elseif sBrush == "water" then
             local hmCL = gt:CreateHeightMapChangeList()
             gt:SetHeightMapChangeList(hybridChangeList, hmCL)
@@ -717,6 +853,27 @@ JurassicAIBuilder._StartTerrainBrush = function(self, job, worldAPIs, onComplete
             gt:SetHeightMapChangeList(hybridChangeList, hmCL)
             local targetY = tonumber(params.target_y) or groundY
             gt:AddHeightMapFlattenBrushWithGradientLimit(hmCL, vPosXZ, radius, radius * 1.5, targetY, strength, DEFAULT_GRADIENT_DEG)
+        elseif sBrush == "smooth" then
+            local hmCL = gt:CreateHeightMapChangeList()
+            gt:SetHeightMapChangeList(hybridChangeList, hmCL)
+            gt:AddHeightMapSmoothingBrush(hmCL, vPosXZ, radius, strength, 0.1)
+        elseif sBrush == "paint_sand" or sBrush == "paint_rock" or sBrush == "paint_dirt" or sBrush == "paint_grass" then
+            local maskCL = gt:CreateQuarterResMaskChangeList()
+            gt:SetQuarterResMaskChangeList(hybridChangeList, maskCL)
+            local targetMask = nil
+            if sBrush == "paint_sand" then
+                targetMask = gt.DevSand
+            elseif sBrush == "paint_rock" then
+                targetMask = gt.DevRock
+            elseif sBrush == "paint_dirt" then
+                targetMask = gt.Dirt
+            end
+            for _, nMask in ipairs({gt.DevSand, gt.DevRock, gt.Dirt}) do
+                if nMask ~= nil then
+                    local delta = (nMask == targetMask) and strength or -strength
+                    gt:AddQuarterResMaskDrawWithBoundedBrush(maskCL, vPosXZ, radius, delta, 0, 1, nMask)
+                end
+            end
         end
     end)
     if brushErr then
@@ -733,6 +890,7 @@ JurassicAIBuilder._StartTerrainBrush = function(self, job, worldAPIs, onComplete
     end
 
     job.sBrush        = sBrush
+    job.brushPos      = { x = x, y = groundY, z = z }
     job.hierarchy     = hierarchy
     job.undoToken     = undoToken
     job.undoPreview   = undoPreview
@@ -760,20 +918,28 @@ JurassicAIBuilder._PreparePreview = function(self, job, worldAPIs, onComplete)
         return
     end
 
-    if job.cmd_type == "build_place" then
+    if job.cmd_type == "build_place" or job.cmd_type == "gate_place" then
         local snappedQ = _SafeCall(function()
             return worldAPIs.civileng:SnapAndHeightSampleFoundationTransform(
                 job.buildingEntity, job.transQ, DEFAULT_SNAP_RANGE_M, DEFAULT_GRADIENT_DEG, DEFAULT_FLATTEN_MARGIN_M
             )
         end)
-        if snappedQ then
-            _SafeCall(function()
-                api.transform.SetTransform(job.buildingEntity, snappedQ)
+        local targetQ = snappedQ or job.transQ
+
+        if job.cmd_type == "gate_place" and worldAPIs.civileng.FindBestBuildFoundationSetup then
+            local tSetup = {}
+            local setupRes = _SafeCall(function()
+                return worldAPIs.civileng:FindBestBuildFoundationSetup(job.buildingEntity, targetQ, tSetup)
             end)
-            job.placedQ = snappedQ
-        else
-            job.placedQ = job.transQ
+            if type(setupRes) == "userdata" and setupRes.GetPos then
+                targetQ = setupRes
+            end
         end
+
+        _SafeCall(function()
+            api.transform.SetTransform(job.buildingEntity, targetQ)
+        end)
+        job.placedQ = targetQ
 
         local _, bfErr = _SafeCall(function()
             worldAPIs.civileng:BuildFoundation(hierarchy, job.buildingEntity)
@@ -796,6 +962,25 @@ JurassicAIBuilder._PreparePreview = function(self, job, worldAPIs, onComplete)
         if updErr then
             self:_BeginCancelOrFail(job, worldAPIs, onComplete, "error", "BUILD_FAILED", "UpdateFoundationOperations failed: " .. tostring(updErr))
             return
+        end
+    elseif job.cmd_type == "demolish" then
+        if type(job.destroyChanges) ~= "table" or next(job.destroyChanges) == nil then
+            self:_BeginCancelOrFail(job, worldAPIs, onComplete, "rejected", "INVALID_TARGET", "No destroy changes found for target " .. tostring(job.targetId))
+            return
+        end
+        for entity, sMethod in pairs(job.destroyChanges) do
+            local fn = worldAPIs.civileng[sMethod]
+            if type(fn) ~= "function" then
+                self:_BeginCancelOrFail(job, worldAPIs, onComplete, "error", "BUILD_FAILED", "Unknown civileng destroy method: " .. tostring(sMethod))
+                return
+            end
+            local _, dErr = _SafeCall(function()
+                fn(worldAPIs.civileng, hierarchy, entity)
+            end)
+            if dErr then
+                self:_BeginCancelOrFail(job, worldAPIs, onComplete, "error", "BUILD_FAILED", "Destroy op " .. tostring(sMethod) .. " failed: " .. tostring(dErr))
+                return
+            end
         end
     else
         -- fence_place / network_place:
@@ -876,6 +1061,10 @@ JurassicAIBuilder.Advance = function(self, dt, worldAPIs, onComplete)
         end
         if job.cmd_type == "build_place" then
             self:_StartBuildPlace(job, worldAPIs, onComplete)
+        elseif job.cmd_type == "gate_place" then
+            self:_StartBuildPlace(job, worldAPIs, onComplete, "RangerGate")
+        elseif job.cmd_type == "demolish" then
+            self:_StartDemolish(job, worldAPIs, onComplete)
         elseif job.cmd_type == "fence_place" or job.cmd_type == "network_place" then
             self:_StartNetworkPlace(job, worldAPIs, onComplete)
         elseif job.cmd_type == "terrain_brush" then
@@ -1047,20 +1236,45 @@ JurassicAIBuilder.Advance = function(self, dt, worldAPIs, onComplete)
         end) == true
         if bDone or job.stateTime >= FINALIZE_TIMEOUT_SEC then
             if api and api.undo and api.undo.Checkpoint then
-                _SafeCall(function() api.undo.Checkpoint({}) end)
+                if job.cmd_type == "demolish" then
+                    _SafeCall(function() api.undo.Checkpoint({ Editor = "DeleteMode" }) end)
+                else
+                    _SafeCall(function() api.undo.Checkpoint({}) end)
+                end
             end
             local msg
-            if job.cmd_type == "build_place" then
+            local entityId = nil
+            local actualPos = nil
+            if job.cmd_type == "build_place" or job.cmd_type == "gate_place" then
+                entityId = job.buildingEntity and tostring(job.buildingEntity) or nil
+                if job.buildingEntity and api and api.transform and api.transform.CalculateWorldPosition then
+                    actualPos = _Vec3ToTable(_SafeCall(function()
+                        return api.transform.CalculateWorldPosition(job.buildingEntity)
+                    end))
+                end
+                if not actualPos and job.placedQ and job.placedQ.GetPos then
+                    actualPos = _Vec3ToTable(_SafeCall(function() return job.placedQ:GetPos() end))
+                end
                 msg = string.format("Placed %s (ent=%s, cashDelta=%s)",
                     tostring(job.sBuilding), tostring(job.buildingEntity), tostring(job.cashDelta))
             elseif job.cmd_type == "fence_place" or job.cmd_type == "network_place" then
+                entityId = job.connEntity and tostring(job.connEntity) or (job.endJunc and tostring(job.endJunc) or nil)
+                if job.endTransQ and job.endTransQ.GetPos then
+                    actualPos = _Vec3ToTable(_SafeCall(function() return job.endTransQ:GetPos() end))
+                end
                 msg = string.format("Placed %s/%s segment (conn=%s, cashDelta=%s)",
                     tostring(job.sNetwork), tostring(job.sElement), tostring(job.connEntity), tostring(job.cashDelta))
+            elseif job.cmd_type == "demolish" then
+                entityId = job.targetId and tostring(job.targetId) or nil
+                actualPos = job.targetPos
+                msg = string.format("Demolished entity %s (cashDelta=%s)",
+                    tostring(job.targetId), tostring(job.cashDelta))
             else
+                actualPos = job.brushPos
                 msg = string.format("Applied terrain brush %s (cashDelta=%s)",
                     tostring(job.sBrush), tostring(job.cashDelta))
             end
-            self:_FinishJob(job, worldAPIs, onComplete, "ok", nil, msg)
+            self:_FinishJob(job, worldAPIs, onComplete, "ok", nil, msg, entityId, actualPos)
         end
         return
     end
