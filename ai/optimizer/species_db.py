@@ -43,7 +43,7 @@ REAL_BUILDING_IDS: dict[str, str] = {
     "research": "ResearchCenter",
     "acu": "ACU",
     "ranger": "RangerCentre",
-    "hatchery": "HammondCreationLab",
+    "hatchery": "Hatchery",  # Matanceros BuildFoundation.Confirm and live building state
     "viewing_gallery": "ViewingGallery",
     "viewing_platform": "ViewingPlatform",
     "hotel": "Hotel",

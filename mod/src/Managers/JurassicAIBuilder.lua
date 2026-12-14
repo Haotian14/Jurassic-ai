@@ -179,36 +179,47 @@ local function _WorldXZToLocalVec2(Vector2, transQ, wx, wz)
     return Vector2:new(lx, lz)
 end
 
+local function _FormatTrueKeys(t)
+    if type(t) ~= "table" then return "" end
+    local keys = {}
+    for k, v in pairs(t) do
+        if v == true then keys[#keys + 1] = tostring(k) end
+    end
+    table.sort(keys)
+    return #keys > 0 and (" [" .. table.concat(keys, ",") .. "]") or ""
+end
+
 -- Map verified JWE1 GetCommitFailReasons() table keys to structured Phase 5 error codes.
 local function _MapFailReasons(tReasons)
     if type(tReasons) ~= "table" then
         return "BUILD_FAILED", "Preview validation failed (no fail reasons returned)"
     end
+    local detail = _FormatTrueKeys(tReasons)
     if tReasons.bTooExpensive then
-        return "TOO_EXPENSIVE", "Insufficient cash for placement"
+        return "TOO_EXPENSIVE", "Insufficient cash for placement" .. detail
     end
     if tReasons.bOutsidePlayableArea then
-        return "OUTSIDE_PLAYABLE_AREA", "Placement is outside playable park area"
+        return "OUTSIDE_PLAYABLE_AREA", "Placement is outside playable park area" .. detail
     end
     if tReasons.bObstructed then
-        return "OBSTRUCTED", "Placement is obstructed by existing object or building"
+        return "OBSTRUCTED", "Placement is obstructed by existing object or building" .. detail
     end
     if tReasons.bCantFlattenTerrain or tReasons.bCantFlattenConstrainedTerrain or tReasons.bBuildingConstraints then
-        return "CANT_FLATTEN_TERRAIN", "Terrain cannot be flattened within gradient or foundation constraints"
+        return "CANT_FLATTEN_TERRAIN", "Terrain cannot be flattened within gradient or foundation constraints" .. detail
     end
     if tReasons.bInWater or tReasons.bNotInWater then
-        return "IN_WATER", "Placement conflicts with water constraint"
+        return "IN_WATER", "Placement conflicts with water constraint" .. detail
     end
     if tReasons.bAreaUnsafe then
-        return "AREA_UNSAFE", "Placement area is unsafe (too close to dinosaur)"
+        return "AREA_UNSAFE", "Placement area is unsafe (too close to dinosaur)" .. detail
     end
     if tReasons.bMustJoinToExistingPath or tReasons.bMustJoinToExistingTrack or tReasons.bTrackNotLegal then
-        return "OBSTRUCTED", "Placement violates network or track connectivity constraint"
+        return "OBSTRUCTED", "Placement violates network or track connectivity constraint" .. detail
     end
     if tReasons.bTutorialPlacementInvalid or tReasons.bTutorialRotationInvalid then
-        return "BUILD_FAILED", "Placement blocked by tutorial constraint"
+        return "BUILD_FAILED", "Placement blocked by tutorial constraint" .. detail
     end
-    return "BUILD_FAILED", "Preview rejected by C++ foundation validator"
+    return "BUILD_FAILED", "Preview rejected by C++ foundation validator" .. detail
 end
 
 -- Query Paths/GetIdentBuildData(sIdent) via api.database if available.
@@ -581,13 +592,32 @@ JurassicAIBuilder._StartNetworkPlace = function(self, job, worldAPIs, onComplete
     local needStartJunc, needEndJunc = true, true
     local startTransQ, endTransQ = nil, nil
 
-    local okS, snapSQ, snapSEnt, snapSType = pcall(function()
-        return civileng:SnapToNetwork(eNetwork, self._Vector3:new(sx, sy, sz), nSnapRadius, 1, 0, 0)
-    end)
-    if okS and snapSEnt ~= nil and snapSType == civileng.InstanceType_Junction then
-        startJunc     = snapSEnt
-        needStartJunc = false
-        startTransQ   = snapSQ or _SafeCall(function() return api.transform.CalculateWorldTransform(snapSEnt) end)
+    local fromBldg = tonumber(params.from_building_id)
+    if fromBldg and sNetwork == "Path" and civileng.FindAutoBuildFromJunction then
+        local autoJunc = _SafeCall(function()
+            return civileng:FindAutoBuildFromJunction(fromBldg)
+        end)
+        if autoJunc ~= nil then
+            startJunc     = autoJunc
+            needStartJunc = false
+            startTransQ   = _SafeCall(function() return api.transform.CalculateWorldTransform(autoJunc) end)
+        end
+    end
+
+    if not startJunc then
+        local nStartSnap = (fromBldg and sNetwork == "Path") and 32 or nSnapRadius
+        local okS, snapSQ, snapSEnt, snapSType = pcall(function()
+            return civileng:SnapToNetwork(eNetwork, self._Vector3:new(sx, sy, sz), nStartSnap, 1, 0, 0)
+        end)
+        if okS and snapSEnt ~= nil and snapSType == civileng.InstanceType_Junction then
+            startJunc     = snapSEnt
+            needStartJunc = false
+            startTransQ   = snapSQ or _SafeCall(function() return api.transform.CalculateWorldTransform(snapSEnt) end)
+            if fromBldg then
+                local jx, _, jz = _ReadVec3Coords(_SafeCall(function() return startTransQ:GetPos() end))
+                api.debug.Trace("[JAI_BUILDER] from_building_id=" .. tostring(fromBldg) .. " snapped to junc=" .. tostring(snapSEnt) .. " pos=(" .. tostring(jx) .. "," .. tostring(jz) .. ")")
+            end
+        end
     end
     if not startTransQ then
         startTransQ = _SafeCall(function()
@@ -933,6 +963,13 @@ JurassicAIBuilder._PreparePreview = function(self, job, worldAPIs, onComplete)
             end)
             if type(setupRes) == "userdata" and setupRes.GetPos then
                 targetQ = setupRes
+            end
+            if type(tSetup.RemoveList) == "table" then
+                for _, remEnt in pairs(tSetup.RemoveList) do
+                    _SafeCall(function()
+                        worldAPIs.civileng:DestroyFoundation(hierarchy, remEnt)
+                    end)
+                end
             end
         end
 

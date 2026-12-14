@@ -1,87 +1,62 @@
------------------------------------------------------------------------
---  @file   Managers/JurassicAIAutoEnter.lua
---  @brief  Optional StartScreen manager: if runtime/auto_enter.flag is
---          present, automatically transitions into the requested park
---          world using verified Cobra API api.game.RequestTransition.
------------------------------------------------------------------------
-local global   = _G
-local api      = global.api
-local ipairs   = global.ipairs
-local tostring = global.tostring
-local tonumber = global.tonumber
-local pcall    = global.pcall
-local string   = global.string
+-- Start through CareerSaveManager, never jump directly to a park world.
+-- A fresh menu token must be echoed by the launcher within 30 seconds.
+local global = _G
+local api, tostring, pcall = global.api, global.tostring, global.pcall
 local Mutators = require("Environment.ModuleMutators")
+local AutoEnter = module(..., Mutators.Manager())
+local REQUEST = "C:\\Users\\Administrator\\Desktop\\Jurassic-ai\\runtime\\new_campaign.request"
+local consumed = false
 
-local JurassicAIAutoEnter = module(..., Mutators.Manager())
-
-local RUNTIME_DIR = "C:\\Users\\Administrator\\Desktop\\Jurassic-ai\\runtime"
-local FLAG_PATH   = RUNTIME_DIR .. "\\auto_enter.flag"
-local WORLDS_PATH = RUNTIME_DIR .. "\\worlds.txt"
-
-JurassicAIAutoEnter.Init = function(self, _tProperties, _tEnvironment)
-    api.debug.Trace("[JurassicAI] AutoEnter:Init()")
-    self._bTriggered = false
-    self._nTimer     = 0.0
+AutoEnter.Init = function(self)
+    self.done = true
 end
 
-JurassicAIAutoEnter.Activate = function(self)
-    api.debug.Trace("[JurassicAI] AutoEnter:Activate()")
-    self._bTriggered = false
-    self._nTimer     = 0.0
+AutoEnter.Activate = function(self)
+    self.done = consumed
+    self.elapsed = 0
+    self.pollAt = 3
+    self.token = nil
 end
 
-JurassicAIAutoEnter.Advance = function(self, nDeltaTime)
-    if self._bTriggered then return end
-    self._nTimer = self._nTimer + (tonumber(nDeltaTime) or 0.0)
-    if self._nTimer < 2.0 then return end
-    self._bTriggered = true
-
-    pcall(function()
-        local tWorlds = api.world.GetValidWorldNames("")
-        local lines = {}
-        if tWorlds then
-            for _, w in ipairs(tWorlds) do
-                lines[#lines + 1] = tostring(w)
-            end
-        end
-        api.debug.Trace("[JurassicAI] Valid worlds: " .. global.table.concat(lines, ", "))
-        local wr = api.debug.WriteStringToFile(WORLDS_PATH, global.table.concat(lines, "\n") .. "\n", false)
-        api.debug.Trace("[JurassicAI] WriteStringToFile(worlds.txt) returned: " .. tostring(wr) .. " | io=" .. tostring(global.type(global.io)))
-
-        local sFlag = api.debug.ReadStringFromFile(FLAG_PATH)
-        if not sFlag or #sFlag == 0 then
-            api.debug.Trace("[JurassicAI] AutoEnter: no auto_enter.flag, staying on StartScreen")
+AutoEnter.Advance = function(self, dt)
+    if self.done or consumed then return end
+    self.elapsed = self.elapsed + (global.tonumber(dt) or 0)
+    if self.elapsed < self.pollAt then return end
+    self.pollAt = self.elapsed + 0.5
+    if self.elapsed > 33 then
+        self.done = true
+        return
+    end
+    local ok, err = pcall(function()
+        if not self.token then
+            local stamp = api.time.PerformanceTimeToMilliseconds(api.time.GetPerformanceTimer())
+            self.token = "NEW-" .. tostring(global.math.floor(stamp)) .. "-" .. tostring(self):gsub("%W","")
+            api.debug.Trace("[JAI_MENU] " .. self.token)
             return
         end
-
-        local sQuery = string.lower(string.gsub(sFlag, "%s+", ""))
-        local sTarget = nil
-        if tWorlds then
-            for _, w in ipairs(tWorlds) do
-                local wl = string.lower(tostring(w))
-                if sQuery == "auto" then
-                    if string.find(wl, "matanceros") or string.find(wl, "island1") or string.find(wl, "nublar") then
-                        sTarget = w
-                        break
-                    end
-                elseif string.find(wl, sQuery, 1, true) then
-                    sTarget = w
-                    break
-                end
-            end
+        local request = api.debug.ReadStringFromFile(REQUEST)
+        if request ~= self.token then return end
+        consumed, self.done = true, true
+        local owner = api.player.GetGameOwner()
+        if not api.player.IsValid(owner) then
+            api.debug.Trace("[JAI_NEW_ERROR] No game owner")
+            return
         end
-
-        if sTarget then
-            api.debug.Trace("[JurassicAI] AutoEnter: RequestTransition(" .. tostring(sTarget) .. ")")
-            api.game.RequestTransition(sTarget)
-        else
-            api.debug.Trace("[JurassicAI] AutoEnter: no world matched query '" .. sQuery .. "'. See runtime/worlds.txt")
+        local db = global.require("Database.GameDatabase")
+        if db.GetGameModeForCareerID("Campaign") ~= "Campaign" then
+            api.debug.Trace("[JAI_NEW_ERROR] Unrecognized career")
+            return
         end
+        local save = api.game.GetEnvironment():RequireInterface("Interfaces.ICareerSave")
+        api.debug.Trace("[JAI_NEW] StartNewGame Campaign")
+        local started, reason = save:StartNewGame("Campaign")
+        if started == false then api.debug.Trace("[JAI_NEW_ERROR] " .. tostring(reason)) end
     end)
+    if not ok then
+        self.done = true
+        api.debug.Trace("[JAI_NEW_ERROR] " .. tostring(err))
+    end
 end
-
-JurassicAIAutoEnter.Deactivate = function(self) end
-JurassicAIAutoEnter.Shutdown   = function(self) end
-
-Mutators.VerifyManagerModule(JurassicAIAutoEnter)
+AutoEnter.Deactivate = function(self) self.done = true end
+AutoEnter.Shutdown = function(self) self.done = true end
+Mutators.VerifyManagerModule(AutoEnter)

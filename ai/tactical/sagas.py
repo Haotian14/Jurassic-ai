@@ -11,6 +11,7 @@ from typing import Any, Callable, Literal, Optional
 from ..bridge.models import CommandAck, CommandItem
 from ..bridge.world_model import WorldModel
 from ..layout.solver import find_buildable_site
+from ..optimizer.species_db import REAL_BUILDING_IDS
 
 SagaStatus = Literal["pending", "running", "succeeded", "failed"]
 
@@ -319,21 +320,53 @@ def make_connect_building_saga(
     steps: list[SagaStep] = []
 
     if need_path:
-        path_target = _fallback_nearest_node(world, "Path", (bx, bz), exclude_id=building_id)
+        bldg_obj = next((b for b in world.buildings if str(b.id) == str(building_id)), None)
+        door_pos = getattr(bldg_obj, "door_position", None) if bldg_obj is not None else None
+        anchor_xz = (float(door_pos.x), float(door_pos.z)) if door_pos is not None else (bx, bz)
+        path_target = _fallback_nearest_node(world, "Path", anchor_xz, exclude_id=building_id)
         if path_target is not None:
-            for p0, p1 in _subdivide_segment((bx, bz), path_target, max_len=45.0):
+            waypoints: list[tuple[float, float]] = [anchor_xz]
+            if door_pos is not None:
+                # Step 15m outward from the building center through the door so path clears the building footprint,
+                # then make a clean orthogonal L-turn toward the target road junction.
+                odx = anchor_xz[0] - bx
+                odz = anchor_xz[1] - bz
+                olen = math.hypot(odx, odz)
+                if olen > 1.0:
+                    # Prefer dominant axis outward to exit cleanly perpendicular to the facade
+                    if abs(odx) >= abs(odz):
+                        exit_pt = (round(anchor_xz[0] + (15.0 if odx > 0 else -15.0), 2), round(anchor_xz[1], 2))
+                        corner_pt = (exit_pt[0], round(path_target[1], 2))
+                    else:
+                        exit_pt = (round(anchor_xz[0], 2), round(anchor_xz[1] + (15.0 if odz > 0 else -15.0), 2))
+                        corner_pt = (round(path_target[0], 2), exit_pt[1])
+                    waypoints.append(exit_pt)
+                    if math.hypot(corner_pt[0] - exit_pt[0], corner_pt[1] - exit_pt[1]) >= 4.0 and math.hypot(
+                        corner_pt[0] - path_target[0], corner_pt[1] - path_target[1]
+                    ) >= 4.0:
+                        waypoints.append(corner_pt)
+            waypoints.append(path_target)
+
+            all_segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+            for w0, w1 in zip(waypoints, waypoints[1:]):
+                all_segs.extend(_subdivide_segment(w0, w1, max_len=45.0))
+
+            for seg_idx, (p0, p1) in enumerate(all_segs):
+                path_params: dict[str, Any] = {
+                    "network": "Path",
+                    "element_type": "FlatFancyPathElement",
+                    "start": {"x": p0[0], "z": p0[1]},
+                    "end": {"x": p1[0], "z": p1[1]},
+                }
+                if seg_idx == 0:
+                    path_params["from_building_id"] = building_id
                 steps.append(
                     SagaStep(
                         command=CommandItem(
                             cmd_id=f"saga-path-{building_id}-{uuid.uuid4().hex[:6]}",
                             type="network_place",
                             priority="normal",
-                            params={
-                                "network": "Path",
-                                "element_type": "FlatFancyPathElement",
-                                "start": {"x": p0[0], "z": p0[1]},
-                                "end": {"x": p1[0], "z": p1[1]},
-                            },
+                            params=path_params,
                         ),
                         estimated_cost=500.0,
                     )
@@ -577,7 +610,7 @@ def make_build_enclosure_saga(
                     type="build_place",
                     priority="normal",
                     params={
-                        "building_type": "HammondCreationLab",
+                        "building_type": REAL_BUILDING_IDS["hatchery"],
                         "position": {"x": hx, "y": 0.0, "z": hz},
                         "rotation_deg": hrot,
                         "flatten": True,

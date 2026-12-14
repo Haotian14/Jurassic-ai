@@ -130,6 +130,7 @@ class BuildingState(BaseModel):
     hatchery_available_space: Optional[int] = None
     hatchery_incubating: Optional[int] = None
     position: Optional[Vec3] = None
+    door_position: Optional[Vec3] = None
 
     @field_validator("id", mode="before")
     @classmethod
@@ -267,6 +268,18 @@ class TechEntry(BaseModel):
         return v
 
 
+class TutorialPlacementBox(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    x: float
+    y: float = 0.0
+    z: float
+    sx: float = 0.0
+    sy: float = 0.0
+    sz: float = 0.0
+    rot: float = 0.0
+
+
 class CampaignState(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -287,6 +300,9 @@ class CampaignState(BaseModel):
     offered_contracts: list[ContractEntry] = Field(default_factory=list)
     active_contracts: list[ContractEntry] = Field(default_factory=list)
     completed_contracts: list[ContractEntry] = Field(default_factory=list)
+    in_tutorial: bool = False
+    tutorial_mission_id: Optional[str] = None
+    tutorial_placement_boxes: list[TutorialPlacementBox] = Field(default_factory=list)
 
     @field_validator(
         "junk_fossil_ids", "extractable_fossil_ids", "redundant_fossil_ids", mode="before"
@@ -306,6 +322,7 @@ class CampaignState(BaseModel):
         "offered_contracts",
         "active_contracts",
         "completed_contracts",
+        "tutorial_placement_boxes",
         mode="before",
     )
     @classmethod

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Any, Literal, Optional, TypeVar
@@ -529,15 +530,72 @@ class WorldModel:
         radius_m: float,
         theme: str = "general",
         species: Optional[list[str]] = None,
+        hatchery_id: Optional[str] = None,
     ) -> None:
         """Record a constructed enclosure footprint and theme for later planners/reflexes."""
-        self.enclosures[enclosure_id] = {
+        entry: dict[str, Any] = {
             "id": enclosure_id,
             "centroid": (float(centroid[0]), float(centroid[1])),
             "radius_m": float(radius_m),
             "theme": theme,
             "species": list(species) if species is not None else [],
         }
+        if hatchery_id is not None:
+            entry["hatchery_id"] = str(hatchery_id)
+        self.enclosures[enclosure_id] = entry
+
+    def infer_existing_enclosures(self, default_radius_m: float = 45.0) -> int:
+        """Infer pre-existing enclosures from live hatcheries/feeders/dinosaurs when enclosures is empty.
+
+        Returns the number of inferred enclosures added.
+        """
+        if self.enclosures:
+            return 0
+        added = 0
+        for b in self.buildings:
+            btype = (b.type or "").lower()
+            is_hatch = bool(b.is_hatchery) or "hammond" in btype or "hatchery" in btype
+            if not is_hatch or b.position is None:
+                continue
+            if b.is_complete is False:
+                continue
+            hx, hz = float(b.position.x), float(b.position.z)
+            # Find nearby feeders/dinosaurs within 90m to estimate enclosure centroid & species
+            nearby_pts: list[tuple[float, float]] = [(hx, hz)]
+            nearby_species: list[str] = []
+            theme = "Herbivore"
+            for other in self.buildings:
+                if other.position is None:
+                    continue
+                otype = (other.type or "").lower()
+                if "feeder" in otype:
+                    ox, oz = float(other.position.x), float(other.position.z)
+                    if math.hypot(ox - hx, oz - hz) <= 90.0:
+                        nearby_pts.append((ox, oz))
+                        if "carnivore" in otype or "livebait" in otype:
+                            theme = "Carnivore"
+            for d in self.dinosaurs:
+                if d.is_dead or d.position is None:
+                    continue
+                dx, dz = float(d.position.x), float(d.position.z)
+                if math.hypot(dx - hx, dz - hz) <= 95.0:
+                    nearby_pts.append((dx, dz))
+                    if d.species and d.species not in nearby_species:
+                        nearby_species.append(d.species)
+            cx = round(sum(p[0] for p in nearby_pts) / len(nearby_pts), 2)
+            cz = round(sum(p[1] for p in nearby_pts) / len(nearby_pts), 2)
+            hid = b.hatchery_id or b.id
+            enc_id = f"INFERRED-{hid}"
+            self.register_enclosure(
+                enclosure_id=enc_id,
+                centroid=(cx, cz),
+                radius_m=default_radius_m,
+                theme=theme,
+                species=nearby_species,
+                hatchery_id=hid,
+            )
+            added += 1
+        return added
 
     def nearest_network_node(
         self, network: str, xz: tuple[float, float]

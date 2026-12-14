@@ -152,6 +152,7 @@ class CampaignPhaseFSM:
         self.current_island: Optional[str] = None
         self.island_star_high_water: dict[str, float] = {}
         self.completed_islands: list[str] = []
+        self.enclosures_by_island: dict[str, dict[str, dict]] = {}
 
         self._cooldowns: dict[str, float] = {}
 
@@ -190,19 +191,49 @@ class CampaignPhaseFSM:
         completed = data.get("completed_islands")
         if isinstance(completed, list):
             self.completed_islands = [str(x) for x in completed]
+        enc_map = data.get("enclosures_by_island")
+        if isinstance(enc_map, dict):
+            restored: dict[str, dict[str, dict]] = {}
+            for isl, encs in enc_map.items():
+                if not isinstance(encs, dict):
+                    continue
+                isl_encs: dict[str, dict] = {}
+                for eid, edata in encs.items():
+                    if not isinstance(edata, dict):
+                        continue
+                    item = dict(edata)
+                    c = item.get("centroid")
+                    if isinstance(c, (list, tuple)) and len(c) >= 2:
+                        item["centroid"] = (float(c[0]), float(c[1]))
+                    isl_encs[str(eid)] = item
+                restored[str(isl)] = isl_encs
+            self.enclosures_by_island = restored
         return True
 
     def save_checkpoint(self) -> None:
-        """Atomically persist campaign phase, star high-water marks, and completed islands."""
+        """Atomically persist campaign phase, star high-water marks, completed islands, and enclosures."""
         if self.checkpoint_path is None:
             return
         self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+        serializable_enclosures: dict[str, dict[str, dict]] = {}
+        for isl, encs in self.enclosures_by_island.items():
+            isl_out: dict[str, dict] = {}
+            for eid, edata in encs.items():
+                if not isinstance(edata, dict):
+                    continue
+                item = dict(edata)
+                c = item.get("centroid")
+                if isinstance(c, (list, tuple)) and len(c) >= 2:
+                    item["centroid"] = [float(c[0]), float(c[1])]
+                isl_out[str(eid)] = item
+            serializable_enclosures[str(isl)] = isl_out
         payload = {
             "schema_version": "0.2.0",
             "current_island": self.current_island,
             "current_phase": self.phase,
             "island_star_high_water": dict(self.island_star_high_water),
             "completed_islands": list(self.completed_islands),
+            "enclosures_by_island": serializable_enclosures,
         }
         tmp_path = self.checkpoint_path.with_suffix(self.checkpoint_path.suffix + ".tmp")
         tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -465,7 +496,18 @@ class CampaignPhaseFSM:
         commands: list[CommandItem] = []
 
         state_changed = self._update_phase(world)
-        profile = get_island_profile(world.island_id or self.current_island)
+        island_key = world.island_id or self.current_island
+        if island_key:
+            saved_encs = self.enclosures_by_island.get(island_key)
+            if not world.enclosures and saved_encs:
+                for eid, edata in saved_encs.items():
+                    world.enclosures[eid] = dict(edata)
+            elif world.enclosures:
+                normalized = {str(eid): dict(edata) for eid, edata in world.enclosures.items() if isinstance(edata, dict)}
+                if normalized != saved_encs:
+                    self.enclosures_by_island[island_key] = normalized
+                    state_changed = True
+        profile = get_island_profile(island_key)
 
         # Island-specific early openers (Tacano debt recovery & Sorna wild dino capture)
         commands.extend(self._evaluate_tacano_debt_recovery(world, profile, now))

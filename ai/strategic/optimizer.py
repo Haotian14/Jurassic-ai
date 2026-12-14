@@ -80,6 +80,7 @@ class StrategicOptimizer:
         min_clearance_m: float = 20.0,
         build_cooldown_sec: float = 30.0,
         release_cooldown_sec: float = 15.0,
+        max_connection_attempts: int = 3,
         saga_runner: Optional[SagaRunner] = None,
         phase_fsm: Optional[CampaignPhaseFSM] = None,
         perfect_architect: Optional[PerfectWorldArchitect] = None,
@@ -90,6 +91,7 @@ class StrategicOptimizer:
         self.min_clearance_m = min_clearance_m
         self.build_cooldown_sec = build_cooldown_sec
         self.release_cooldown_sec = release_cooldown_sec
+        self.max_connection_attempts = max(1, int(max_connection_attempts))
 
         self.saga_runner: SagaRunner = saga_runner if saga_runner is not None else SagaRunner()
         self.phase_fsm: CampaignPhaseFSM = phase_fsm if phase_fsm is not None else CampaignPhaseFSM()
@@ -99,6 +101,8 @@ class StrategicOptimizer:
 
         self._last_eval_ts: Optional[float] = None
         self._cooldowns: dict[str, float] = {}
+        self._connect_attempts: dict[str, int] = {}
+        self._tutorial_build_attempts: int = 0
         self.last_diagnosis: Optional[str] = None
         self._enclosure_seq: int = 1
 
@@ -177,6 +181,18 @@ class StrategicOptimizer:
         )
 
     @staticmethod
+    def _is_excluded_from_connection(b: Any) -> bool:
+        """Buildings under construction, damaged/surging/sabotaged, under repair, or switched off."""
+        return bool(
+            getattr(b, "is_complete", None) is False
+            or getattr(b, "is_damaged", None) is True
+            or getattr(b, "is_surging", None) is True
+            or getattr(b, "is_sabotaged", None) is True
+            or getattr(b, "is_under_repair", None) is True
+            or getattr(b, "is_turned_off", None) is True
+        )
+
+    @staticmethod
     def _has_power_deficit(world: WorldModel) -> bool:
         # GetTotalActualUtilityProduction measures load (research/02 §2.2).
         # Matanceros reports 22 actual / 38 desired with every building powered.
@@ -185,7 +201,12 @@ class StrategicOptimizer:
             return power.desired_usage > power.total_output
         if power and power.outage_building_ids:
             return True
-        if any(b.is_powered is False for b in world.buildings):
+        if any(
+            b.is_powered is False
+            and getattr(b, "is_complete", None) is not False
+            and getattr(b, "is_turned_off", None) is not True
+            for b in world.buildings
+        ):
             return True
         if any(b.is_powered is True for b in world.buildings):
             return False
@@ -208,6 +229,15 @@ class StrategicOptimizer:
                 self.last_diagnosis = "saga:connect_building"
             return cmds
 
+        # Reset retry counters for buildings that have recovered
+        for b in world.buildings:
+            if (
+                b.is_operational is not False
+                and getattr(b, "is_supplied", None) is not False
+                and b.is_powered is not False
+            ):
+                self._connect_attempts.pop(b.id, None)
+
         unconnected_fn = getattr(world, "unconnected_buildings", None)
         unpowered_fn = getattr(world, "unpowered_buildings", None)
         unconnected = list(unconnected_fn()) if callable(unconnected_fn) else [
@@ -217,15 +247,18 @@ class StrategicOptimizer:
             b for b in world.buildings if b.is_powered is False
         ]
 
-        # Also catch buildings explicitly marked non-operational with a known position
+        # Also catch buildings explicitly marked non-operational with a known position,
+        # excluding buildings under construction, damaged/surging/under-repair, or switched off.
         by_id: dict[str, tuple[Any, bool, bool]] = {}
         for b in unconnected:
-            by_id[b.id] = (b, True, b.is_powered is False)
+            if not self._is_excluded_from_connection(b):
+                by_id[b.id] = (b, True, b.is_powered is False)
         for b in unpowered:
-            prev = by_id.get(b.id)
-            by_id[b.id] = (b, prev[1] if prev else (getattr(b, "is_supplied", None) is False), True)
+            if not self._is_excluded_from_connection(b):
+                prev = by_id.get(b.id)
+                by_id[b.id] = (b, prev[1] if prev else (getattr(b, "is_supplied", None) is False), True)
         for b in world.buildings:
-            if b.is_operational is False and b.id not in by_id:
+            if b.is_operational is False and b.id not in by_id and not self._is_excluded_from_connection(b):
                 by_id[b.id] = (
                     b,
                     getattr(b, "is_supplied", None) is not True,
@@ -247,6 +280,8 @@ class StrategicOptimizer:
                 continue
             if gen_deficit and b.type.startswith("PowerStation"):
                 continue
+            if self._connect_attempts.get(bid, 0) >= self.max_connection_attempts:
+                continue
             key = f"connect:{bid}"
             if not self._ready(key, self.build_cooldown_sec, now):
                 continue
@@ -258,6 +293,7 @@ class StrategicOptimizer:
                 need_power=need_power,
             )
             if saga is not None and self.saga_runner.submit(saga):
+                self._connect_attempts[bid] = self._connect_attempts.get(bid, 0) + 1
                 self._mark(key, now)
                 self.last_diagnosis = f"bottleneck:connect_building:{bid}"
                 return self.saga_runner.tick(world, now=now)
@@ -360,17 +396,175 @@ class StrategicOptimizer:
         return None
 
     @staticmethod
-    def _find_ready_hatchery(world: WorldModel) -> Optional[str]:
+    def _find_ready_hatchery(
+        world: WorldModel,
+        target_enclosure_id: Optional[str] = None,
+    ) -> Optional[str]:
+        ready: list[Any] = []
         for b in world.buildings:
             btype = (b.type or "").lower()
             is_hatch = bool(b.is_hatchery) or "hammond" in btype or "hatchery" in btype
-            if not is_hatch or b.is_operational is False or b.is_powered is False:
+            if (
+                not is_hatch
+                or b.is_operational is False
+                or b.is_powered is False
+                or getattr(b, "is_complete", None) is False
+                or getattr(b, "is_turned_off", None) is True
+            ):
                 continue
             avail = getattr(b, "hatchery_available_space", None)
             if avail is not None and avail <= 0:
                 continue
-            return b.hatchery_id or b.id
-        return None
+            ready.append(b)
+
+        if not ready:
+            return None
+
+        enclosures = getattr(world, "enclosures", None) or {}
+        if target_enclosure_id and isinstance(enclosures, dict) and target_enclosure_id in enclosures:
+            enc = enclosures[target_enclosure_id]
+            if isinstance(enc, dict):
+                enc_hid = enc.get("hatchery_id")
+                if enc_hid is not None:
+                    for b in ready:
+                        if str(b.hatchery_id or b.id) == str(enc_hid) or str(b.id) == str(enc_hid):
+                            return b.hatchery_id or b.id
+                centroid = enc.get("centroid")
+                if centroid is not None and len(centroid) >= 2:
+                    cx, cz = float(centroid[0]), float(centroid[1])
+                    max_dist = max(float(enc.get("radius_m") or 40.0) + 75.0, 120.0)
+                    positioned = [b for b in ready if b.position is not None]
+                    if positioned:
+                        nearest = min(
+                            positioned,
+                            key=lambda b: math.hypot(float(b.position.x) - cx, float(b.position.z) - cz),
+                        )
+                        dist = math.hypot(float(nearest.position.x) - cx, float(nearest.position.z) - cz)
+                        if dist <= max_dist:
+                            return nearest.hatchery_id or nearest.id
+                        if len(enclosures) > 1:
+                            return None
+
+        return ready[0].hatchery_id or ready[0].id
+
+    def _handle_tutorial(
+        self,
+        world: WorldModel,
+        now: float,
+    ) -> Optional[list[CommandItem]]:
+        """Complete Matanceros opening tutorial (TutorialMission1) before normal expansion."""
+        camp = world.campaign
+        if camp is None:
+            return None
+        in_tut = bool(getattr(camp, "in_tutorial", False))
+        tut_id = getattr(camp, "tutorial_mission_id", None)
+        if not in_tut and tut_id != "TutorialMission1":
+            return None
+
+        hatcheries = [
+            b
+            for b in world.buildings
+            if bool(b.is_hatchery)
+            or "hammond" in (b.type or "").lower()
+            or "hatchery" in (b.type or "").lower()
+        ]
+
+        # Step A: Place HammondCreationLab inside the mission's tutorial placement box
+        if not hatcheries:
+            boxes = list(getattr(camp, "tutorial_placement_boxes", None) or [])
+            if not boxes:
+                self.last_diagnosis = "tutorial:waiting_placement_box"
+                return []
+            key = "tutorial:build_hatchery"
+            if not self._ready(key, min(self.build_cooldown_sec, 10.0), now):
+                self.last_diagnosis = "tutorial:build_hatchery_cooldown"
+                return []
+            box = boxes[0]
+            # Search candidate positions inside the tutorial placement box (e.g., 100m x 80m)
+            # starting at center and stepping across the box footprint so fence edges are avoided.
+            span_x = max(20.0, min(float(getattr(box, "sx", 0.0) or 0.0) * 0.35, 35.0))
+            span_z = max(20.0, min(float(getattr(box, "sy", 0.0) or getattr(box, "sz", 0.0) or 0.0) * 0.35, 35.0))
+            candidates = (
+                (0.0, -span_z, 0.0),
+                (0.0, 0.0, 0.0),
+                (0.0, -span_z, 180.0),
+                (span_x, -span_z, 0.0),
+                (-span_x, -span_z, 0.0),
+                (0.0, span_z, 0.0),
+                (span_x, 0.0, 90.0),
+                (-span_x, 0.0, 270.0),
+            )
+            dx, dz, rot_deg = candidates[self._tutorial_build_attempts % len(candidates)]
+            self._tutorial_build_attempts += 1
+            self._mark(key, now)
+            self.last_diagnosis = "tutorial:build_hatchery"
+            return [
+                CommandItem(
+                    cmd_id=self._cmd_id("tut-hatch"),
+                    type="build_place",
+                    priority="high",
+                    params={
+                        "building_type": REAL_BUILDING_IDS.get("hatchery", "Hatchery"),
+                        "position": {"x": float(box.x) + dx, "y": float(box.y), "z": float(box.z) + dz},
+                        "rotation_deg": float(rot_deg),
+                        "flatten": True,
+                    },
+                )
+            ]
+
+        hatch = hatcheries[0]
+        # Step B: Wait for construction or connection (Step 1 handles path/power routing)
+        if getattr(hatch, "is_complete", None) is False:
+            self.last_diagnosis = "tutorial:waiting_hatchery_construction"
+            return []
+        if (
+            hatch.is_operational is False
+            or getattr(hatch, "is_supplied", None) is False
+            or hatch.is_powered is False
+        ):
+            self.last_diagnosis = "tutorial:waiting_hatchery_online"
+            return []
+
+        hid = hatch.hatchery_id or hatch.id
+        # Step C: Release hatched tutorial dinosaur
+        if (hatch.hatchery_ready_count or 0) > 0:
+            key = f"tutorial:release:{hid}"
+            if self._ready(key, min(self.release_cooldown_sec, 5.0), now):
+                self._mark(key, now)
+                self.last_diagnosis = "tutorial:release_dinosaur"
+                return [
+                    CommandItem(
+                        cmd_id=self._cmd_id("tut-release"),
+                        type="hatchery_release",
+                        priority="high",
+                        params={"hatchery_id": hid},
+                    )
+                ]
+            return []
+
+        # Step D: Wait if incubation is already in progress
+        if (hatch.hatchery_incubating or 0) > 0:
+            self.last_diagnosis = "tutorial:waiting_incubation"
+            return []
+
+        # Step E: Incubate Struthiomimus to complete TutorialMission1
+        key = f"tutorial:incubate:{hid}"
+        if self._ready(key, min(self.release_cooldown_sec, 8.0), now):
+            self._mark(key, now)
+            self.last_diagnosis = "tutorial:incubate_struthiomimus"
+            return [
+                CommandItem(
+                    cmd_id=self._cmd_id("tut-inc"),
+                    type="hatchery_incubate",
+                    priority="high",
+                    params={
+                        "hatchery_id": hid,
+                        "species_id": "Struthiomimus",
+                        "count": 1,
+                    },
+                )
+            ]
+        return []
 
     def evaluate(
         self,
@@ -410,6 +604,11 @@ class StrategicOptimizer:
         connect_cmds = self._try_connect_offline_buildings(world, now)
         if connect_cmds:
             return connect_cmds
+
+        # 1b. Complete active opening tutorial (e.g., Matanceros TutorialMission1) before normal expansion
+        tutorial_cmds = self._handle_tutorial(world, now)
+        if tutorial_cmds is not None:
+            return tutorial_cmds
 
         # 2. Power generation deficit -> PowerStationSmall
         if self._has_power_deficit(world):
@@ -529,6 +728,11 @@ class StrategicOptimizer:
                 self.last_diagnosis = "saga:build_enclosure"
                 return saga_cmds
 
+        if not getattr(world, "enclosures", None):
+            infer_fn = getattr(world, "infer_existing_enclosures", None)
+            if callable(infer_fn):
+                infer_fn()
+
         decision: Optional[IncubationDecision] = plan_next_incubation(
             world,
             budget=avail_capex,
@@ -568,7 +772,7 @@ class StrategicOptimizer:
                             self.last_diagnosis = f"bottleneck:new_enclosure:{decision.species_id}"
                             return self.saga_runner.tick(world, now=now)
             else:
-                hid = self._find_ready_hatchery(world)
+                hid = self._find_ready_hatchery(world, target_enclosure_id=decision.target_enclosure_id)
                 key = f"incubate:{decision.species_id}"
                 if hid is not None and self._ready(key, self.release_cooldown_sec, now):
                     self._mark(key, now)

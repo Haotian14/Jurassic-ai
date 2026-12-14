@@ -275,6 +275,7 @@ def build_arg_parser(default_cmd_file: Optional[Path] = None) -> argparse.Argume
         help="Run autonomous campaign & 5-star/Perfect-World brain on fresh telemetry",
     )
     parser.add_argument("--duration", type=float, help="Stop monitoring or automation after N seconds")
+    parser.add_argument("--campaign-dir", type=Path, help="Separate checkpoint and state directory for this career")
     parser.add_argument("--request-contracts", action="store_true",
                         help="Allow autonomous contract requests (may pause JWE1 for a modal)")
     parser.add_argument(
@@ -372,6 +373,9 @@ def main() -> None:
 
     parser = build_arg_parser(default_cmd_file=default_cmd_file)
     args = parser.parse_args()
+    campaign_dir = args.campaign_dir or repo_root / "runtime"
+    if args.campaign_dir is not None:
+        default_mirror = campaign_dir / "state.json"
 
     if args.plan:
         enclosures = plan_cohabitation_park(
@@ -565,7 +569,7 @@ def main() -> None:
                     if callable(register_fn):
                         register_fn(saga_runner.handle_ack)
                     phase_fsm = CampaignPhaseFSM(
-                        checkpoint_path=repo_root / "runtime" / "checkpoint.json",
+                        checkpoint_path=campaign_dir / "checkpoint.json",
                         request_contracts=args.request_contracts,
                         perfect_world_enabled=True,
                         perfect_world_always=bool(args.perfect_world or args.perfect_island),

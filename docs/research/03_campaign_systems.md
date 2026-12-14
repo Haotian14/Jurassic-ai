@@ -133,6 +133,7 @@ Key `Interfaces.IResearchManager` methods:
 - `CanBeginAnyResearch()` → `(bOK, sError)`.
 - `GetResearchTeamAvailability()` → `(nAvailable, nTotal)`.
 - `BeginResearch(nTechID)` → deducts cost (`ExpenditureCategory_Research`), assigns free research team, starts timer, emits `MsgType_TechChangedMessage`.
+- JWE1 1.12.4, local disassembly of `managers.researchmanager.lua.bin` (603–721, 728–733, 781–786). `CouldResearchTech` checks operations strength only. `BeginResearch` asserts on failure of `_CanBeginResearch(nTechID, tTechData, false)`. Passing nil for the data requests the manager's own lookup. Reject the request if that guard cannot be evaluated.
 - `CancelResearch(nTechID)` → cancels and refunds 50% (`Research.RefundAmount` default `0.5`, `ExpenditureCategory_ResearchRefund`).
 - `GetRefundValueForActiveResearch(nTechID)` → number.
 - `IsTechBeingResearched(nTechID)` / `IsValidTech(nTechID)` / `IsTechVisible(nTechID)` / `IsTechEasilyResearchable(nTechID)` / `CouldResearchTech(nTechID)` → boolean.
@@ -246,6 +247,8 @@ local tHighestRep  = tIslandTable:GetHighestIslandReputation() -- peak reputatio
 local nHighestStar = tIslandTable:GetHighestIslandRating()     -- peak star rating
 ```
 - `IParkSystemsDisableManager:IsReputationDisabled()` / `IsContractsDisabled()` / `IsFinanceDisabled()` / `IsRatingsDisabled()` tell the AI whether those systems are active on the current island/mode.
+- `Interfaces.ITutorialUIManager` (verified in `unpacked/Content0/interfaces.itutorialuimanager.lua.bin` / `managers.tutorialuimanager.lua.bin`) exposes `GetIsInTutorial()` -> boolean, and `missions.actions.setplacementboxes.lua.bin` configures tutorial build boxes via `tWorldAPIs.civileng:ClearTutorialBoxes()` / `AddTutorialBox(...)`.
+- `Components.Hatchery` (`unpacked/Content0/components.hatchery.lua.bin`) exposes `GetCapacity(nHatcheryEntityID)`, `GetHatchlingIDInSlotIndex(nHatcheryEntityID, nSlotIndex)`, and `AddHatchlingByGenome(nHatcheryEntityID, sGenomeID, nSlotIndex)`.
 
 ### 4.2 Contracts & Story Missions (`Interfaces.IMissionManager`)
 Mission lifecycle states returned by `GetMissionState(sIslandID, sMissionID)`:

@@ -690,7 +690,7 @@ class TestLayoutPlannerAndIslandProfiles(unittest.TestCase):
             self.assertFalse(-35.0 <= mx <= 35.0 and -55.0 <= mz <= -5.0)
 
     def test_plan_next_incubation_and_real_building_ids(self) -> None:
-        self.assertEqual(REAL_BUILDING_IDS["hatchery"], "HammondCreationLab")
+        self.assertEqual(REAL_BUILDING_IDS["hatchery"], "Hatchery")
         self.assertEqual(REAL_BUILDING_IDS["storm_defense"], "StormDefenceStation")
         self.assertGreaterEqual(len(SPECIES_CATALOG), 16)
         self.assertGreater(SPECIES_CATALOG["Brachiosaurus"].forest_ratio, 0.3)
@@ -955,6 +955,7 @@ class TestLuaStaticAudit(unittest.TestCase):
     def test_lua_control_blocks_delimiters_and_zero_yield(self) -> None:
         for rel in (
             "mod/src/Managers/JurassicAIBridge.lua",
+            "mod/src/Managers/JurassicAICommands.lua",
             "mod/src/Managers/JurassicAIBuilder.lua",
         ):
             src = (REPO_ROOT / rel).read_text(encoding="utf-8")
@@ -1049,10 +1050,11 @@ class TestLuaStaticAudit(unittest.TestCase):
         allowed_tokens = doc_tokens | baseline_verified
 
         bridge_src = (REPO_ROOT / "mod/src/Managers/JurassicAIBridge.lua").read_text(encoding="utf-8")
+        commands_src = (REPO_ROOT / "mod/src/Managers/JurassicAICommands.lua").read_text(encoding="utf-8")
         builder_src = (REPO_ROOT / "mod/src/Managers/JurassicAIBuilder.lua").read_text(encoding="utf-8")
 
         all_local_methods: set[str] = set()
-        for src in (bridge_src, builder_src):
+        for src in (bridge_src, commands_src, builder_src):
             nc, _ = _strip_lua_comments_and_strings(src)
             all_local_methods.update(
                 m.split("=")[0].strip().lstrip(".")
@@ -1061,6 +1063,7 @@ class TestLuaStaticAudit(unittest.TestCase):
 
         for rel, src in (
             ("JurassicAIBridge.lua", bridge_src),
+            ("JurassicAICommands.lua", commands_src),
             ("JurassicAIBuilder.lua", builder_src),
         ):
             nc, _ = _strip_lua_comments_and_strings(src)
@@ -1080,7 +1083,7 @@ class TestLuaStaticAudit(unittest.TestCase):
         self.assertGreaterEqual(len(emitted_cmds), 25)
         for cmd_type in sorted(emitted_cmds):
             self.assertTrue(
-                f'"{cmd_type}"' in bridge_src or f'"{cmd_type}"' in builder_src,
+                f'"{cmd_type}"' in bridge_src or f'"{cmd_type}"' in commands_src or f'"{cmd_type}"' in builder_src,
                 msg=f"Python-emitted command {cmd_type!r} is not handled in Lua!",
             )
 
