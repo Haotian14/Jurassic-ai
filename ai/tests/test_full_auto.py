@@ -363,3 +363,76 @@ def test_tutorial_progression_places_hatchery_incubates_and_releases_before_ops(
     assert len(cmds4) == 1
     assert cmds4[0].type == "build_place"
     assert cmds4[0].params["building_type"] == "ExpeditionCentre"
+
+
+def test_starter_wall_and_ground_feeder_precede_release():
+    from ai.bridge.models import NetworkNodeState, TutorialPlacementBox
+
+    wm = _make_world()
+    wm.network_nodes = [NetworkNodeState(id="w", network="Wall", position=Vec3(x=-449, y=-53, z=67))]
+    wm.campaign = CampaignState(in_tutorial=True, tutorial_mission_id="TutorialMission1",
+                                tutorial_placement_boxes=[TutorialPlacementBox(x=-447, y=-53, z=43, rot=260)])
+    opt = StrategicOptimizer(eval_interval_sec=0)
+    build, = opt.evaluate(wm, now=1)
+    assert build.params["require_wall"]
+    assert build.params["position"]["z"] < build.params["wall_cursor"]["z"]
+    wm.buildings.append(BuildingState(id="h", type="Hatchery", is_hatchery=True,
+                                      is_operational=True, hatchery_ready_count=1))
+    feed, = opt.evaluate(wm, now=15)
+    assert feed.params["building_type"] == "HerbivoreFeeder_Ground"
+    assert feed.params["position"]["z"] > build.params["wall_cursor"]["z"]
+    assert opt.evaluate(wm, now=16) == []
+    wm.buildings.append(BuildingState(id="f", type=feed.params["building_type"], is_feeder=True,
+                                      is_supplied=False, position=Vec3(**feed.params["position"])))
+    assert opt.evaluate(wm, now=25)[0].type == "hatchery_release"
+
+
+@pytest.mark.parametrize("network", ["Path", "Wall", "Power"])
+def test_site_avoids_real_edges_and_nodes(network):
+    from ai.bridge.models import NetworkNodeState
+    from ai.layout.solver import find_buildable_site
+
+    wm = _make_world()
+    nodes = [NetworkNodeState(id="a", network=network, position=Vec3(x=-60, y=0, z=0), links=["b"]),
+             NetworkNodeState(id="b", network=network, position=Vec3(x=60, y=0, z=0))]
+    site = find_buildable_site(wm.buildable_map, network_nodes=nodes)
+    assert abs(site.z) >= 18
+    nodes[0].links.clear()
+    assert find_buildable_site(wm.buildable_map, network_nodes=nodes).z == 0
+    near = find_buildable_site(wm.buildable_map, (-60, 0), network_nodes=nodes)
+    assert (near.x, near.z) != (-60, 0)
+
+
+def test_ops_backoff_allows_guest_services():
+    wm = _make_world(*_all_ops_buildings()[:3])
+    wm.ratings.food = 0.0
+    opt = StrategicOptimizer(eval_interval_sec=0)
+    assert opt.evaluate(wm, now=1)[0].params["building_type"] == "ACU"
+    wm.exhausted_sites["ACU"] = [(0, 0), (40, 0)]
+    assert opt.evaluate(wm, now=35)[0].params["building_type"] == "RangerCentre"
+    assert opt.evaluate(wm, now=40)[0].params["building_type"] == "FastFood"
+
+
+def test_matanceros_gallery_resumes_from_real_path_and_shop_routes_around_research():
+    from ai.bridge.models import NetworkNodeState
+    from ai.tactical.sagas import make_connect_building_saga
+
+    gallery = BuildingState(id="g", type="ViewingGallery", position=Vec3(x=-488, y=-54, z=58.1),
+                            door_position=Vec3(x=-487, y=-54, z=43.12))
+    wm = _make_world(gallery)
+    wm.network_nodes = [
+        NetworkNodeState(id="a", network="Path", position=Vec3(x=-443.86, y=0, z=-18.97)),
+        NetworkNodeState(id="b", network="Path", position=Vec3(x=-487, y=-54, z=28.12)),
+        NetworkNodeState(id="c", network="Power", position=Vec3(x=-443.605, y=-54, z=-75.104)),
+    ]
+    route = make_connect_building_saga("g", (-488, 58.1), wm, need_power=False)
+    first, second = [s.command.params for s in route.steps]
+    assert "from_building_id" not in first
+    assert first["start"] == {"x": -487, "z": 28.12}
+    assert first["end"] == second["start"] == {"x": -487, "z": -5}
+    assert second["end"] == {"x": -443.86, "z": -18.97}
+
+    power = make_connect_building_saga("shop", (-554, -94), wm, need_path=False)
+    sub, first, second = [s.command.params for s in power.steps]
+    assert sub["position"]["x"] == first["start"]["x"] == -530
+    assert first["end"] == second["start"] == {"x": -478, "z": -141}

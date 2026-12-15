@@ -7,7 +7,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Optional, Sequence
 
-from ..bridge.models import CommandItem
+from ..bridge.models import CommandItem, NetworkNodeState
 from ..bridge.world_model import BuildableMap
 from ..optimizer.planner import EnclosurePlan
 from .districts import (
@@ -226,6 +226,8 @@ def find_buildable_site(
     preferred_xz: tuple[float, float] | Vec2 = (0.0, 0.0),
     min_clearance_m: float = 20.0,
     existing_buildings: Optional[Sequence[Any]] = None,
+    network_nodes: Sequence[NetworkNodeState] = (),
+    network_clearance_m: float = 18.0,
 ) -> Optional[Vec2]:
     """Query a live BuildableMap to find the nearest valid (x, z) buildable site.
 
@@ -263,6 +265,25 @@ def find_buildable_site(
             pt = _extract_xz(b)
             if pt is not None:
                 existing_pts.append(pt)
+
+    # Only connect endpoints reported by Cobra. Adjacent entries can be unrelated.
+    nodes = {n.id: n for n in network_nodes if n.position and n.network in ("Wall", "Power", "Path")}
+    segments = []
+    for node in nodes.values():
+        a = node.position
+        segments.append((a.x, a.z, 0.0, 0.0, 1.0))
+        for link in node.links:
+            other = nodes.get(link)
+            if other and other.network == node.network:
+                dx, dz = other.position.x - a.x, other.position.z - a.z
+                segments.append((a.x, a.z, dx, dz, dx*dx + dz*dz or 1.0))
+
+    def near_network(x: float, z: float) -> bool:
+        for ax, az, dx, dz, length_sq in segments:
+            t = max(0.0, min(1.0, ((x - ax)*dx + (z - az)*dz) / length_sq))
+            if math.hypot(x - ax - t*dx, z - az - t*dz) < network_clearance_m:
+                return True
+        return False
 
     clearance = max(0.0, float(min_clearance_m))
     cell_radius = int(math.ceil(clearance / step)) if clearance > 0.0 else 0
@@ -319,6 +340,9 @@ def find_buildable_site(
                         break
                 if too_close:
                     continue
+
+            if near_network(wx, wz):
+                continue
 
             best_dist_sq = dist_sq
             best_site = Vec2(round(wx, 2), round(wz, 2))

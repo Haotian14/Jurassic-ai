@@ -294,7 +294,11 @@ class TacticalExecutor:
                         float(item.params.get("rotation_deg", 0.0)),
                     )
 
-                if jitter_idx < len(self.spiral_jitter_candidates):
+                fixed = item.params.get("require_wall") or item.params.get("building_type") == "HerbivoreFeeder_Ground"
+                limit = len(self.spiral_jitter_candidates)
+                if item.params.get("building_type") in ("FastFood", "ClothesShop", "ACU", "RangerCentre", "ExpeditionCentre", "Laboratory", "ResearchCenter"):
+                    limit = min(limit, 2)
+                if not fixed and jitter_idx < limit:
                     x0, y0, z0, rot0 = self._jitter_bases[dkey]
                     dx, dz, drot = self.spiral_jitter_candidates[jitter_idx]
                     new_params = dict(item.params)
@@ -417,7 +421,17 @@ class TacticalExecutor:
             return None
 
         ready.sort(key=lambda q: (PRIORITY_RANK[q.item.priority], q.enqueued_at))
-        selected = ready[: self.max_batch_size]
+        # One undo preview per batch. Independent non-builder commands may share it.
+        selected = []
+        building = False
+        for entry in ready:
+            if entry.item.type in ASYNC_BUILDER_COMMANDS:
+                if building:
+                    continue
+                building = True
+            selected.append(entry)
+            if len(selected) >= self.max_batch_size:
+                break
         selected_ids = {id(q) for q in selected}
         self._queue = [q for q in self._queue if id(q) not in selected_ids]
 

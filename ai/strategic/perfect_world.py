@@ -173,6 +173,7 @@ class PerfectWorldArchitect:
                 buildable_map=world.buildable_map,
                 preferred_xz=(anchor.x + radius_m * 1.5, anchor.z + radius_m * 1.5),
                 min_clearance_m=max(20.0, radius_m * 0.6),
+                network_nodes=world.network_nodes,
                 existing_buildings=blockers,
             )
         cx = float(site_pt.x) if site_pt is not None else round(anchor.x + 85.0 + len(existing) * 75.0, 2)
@@ -230,6 +231,7 @@ class PerfectWorldArchitect:
                 buildable_map=world.buildable_map,
                 preferred_xz=preferred_xz,
                 min_clearance_m=20.0,
+                network_nodes=world.network_nodes,
                 existing_buildings=[*world.buildings, *world.exhausted_sites.get(building_type, [])],
             )
         pos = (float(site.x), float(site.z)) if site is not None else preferred_xz
@@ -349,7 +351,7 @@ class PerfectWorldArchitect:
                     feeder_type = (
                         REAL_BUILDING_IDS.get("carnivore_feeder", "CarnivoreFeeder")
                         if (spec is not None and spec.diet == "carnivore")
-                        else REAL_BUILDING_IDS.get("herbivore_feeder", "HerbivoreFeeder")
+                        else REAL_BUILDING_IDS.get("herbivore_feeder", "HerbivoreFeeder_Ground")
                     )
                     brushes = _build_biome_brushes(
                         center_xz[0],

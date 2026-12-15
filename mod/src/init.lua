@@ -39,9 +39,33 @@ Dev.AddLuaManagers = function(_fnAdd)
     end
 end
 
--- Register read-only function hooks (ACSE Api_Require only invokes function hooks)
+-- Register function hooks (ACSE Api_Require only invokes function hooks)
 Dev.AddLuaHooks = function(_fnAdd)
     api.debug.Trace("[JurassicAI] Dev.AddLuaHooks() called")
+    -- Only the career started by the single-use launcher can opt into nonblocking offers.
+    _fnAdd("Managers.NotificationManager", function(manager)
+        local getPopup = manager._GetNotificationPopUpHUDData
+        if global.type(getPopup) ~= "function" then return end
+        api.debug.Trace("[JAI_NOTIFY] hook ready")
+        manager._GetNotificationPopUpHUDData = function(self)
+            local first = self.tPoppedUpNotificationSets and self.tPoppedUpNotificationSets[1]
+            local data = first and first.tNotificationData and first.tNotificationData[1]
+            if not data or not self:_IsFullScreenBlockingNotification(data) then return getPopup(self) end
+            local gui = global.require("UI.Controllers.NotificationsGUI")
+            local contract = data.sUIType == gui.CONTRACT or data.sUIType == gui.PICK_CONTRACT
+            local auto = global.require("Managers.JurassicAIAutoEnter")
+            local suppress = contract and auto.nonblockingContracts
+            api.debug.Trace("[JAI_NOTIFY] type=" .. global.tostring(data.sUIType)
+                .. " nonblocking=" .. global.tostring(suppress))
+            if not suppress then return getPopup(self) end
+            local prev = self.bDebugDisableFullScreenNotifications
+            self:Shell_DisableFullScreenNotifications(true)
+            local ok, popup, full, prompt = global.pcall(getPopup, self)
+            self:Shell_DisableFullScreenNotifications(prev)
+            if not ok then global.error(popup) end
+            return popup, full, prompt
+        end
+    end)
     local ok, err = global.pcall(function()
         api.debug.RunShellCommand("ImportModule Managers.JurassicAIBuildProbe")
         local BuildProbe = global.require("Managers.JurassicAIBuildProbe")

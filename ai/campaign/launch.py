@@ -27,7 +27,7 @@ def backup_saves(src: Path, dst: Path) -> None:
                 raise RuntimeError(f"Backup mismatch for {f.name}")
 
 
-def launch(exe: Path, directory: Path, timeout: float = 180) -> None:
+def launch(exe: Path, directory: Path, timeout: float = 180, *, unattended: bool = False) -> None:
     if os.name != "nt" or not exe.is_file():
         raise RuntimeError("Installed JWE1 on Windows required")
     processes = subprocess.check_output(["tasklist.exe","/FI","IMAGENAME eq JWE.exe","/FO","CSV","/NH"])
@@ -47,6 +47,7 @@ def launch(exe: Path, directory: Path, timeout: float = 180) -> None:
     print("Launched JWE", process.pid, flush=True)
     end = time.monotonic() + timeout
     token = None
+    payload = None
     try:
         while time.monotonic() < end:
             time.sleep(0.5)
@@ -63,8 +64,9 @@ def launch(exe: Path, directory: Path, timeout: float = 180) -> None:
                 if "startscreen->" in session or "[JAI_FAST]" in session:
                     raise RuntimeError("Unexpected existing world")
                 token = match[1]
+                payload = token + ("-unattended" if unattended else "")
                 with request.open("x",encoding="ascii") as out:
-                    out.write(token)
+                    out.write(payload)
                 print("One-time campaign request sent", flush=True)
             if match[1] != token:
                 raise RuntimeError("Game session changed")
@@ -80,7 +82,7 @@ def launch(exe: Path, directory: Path, timeout: float = 180) -> None:
                     return
         raise TimeoutError("No confirmed new career and autosave")
     finally:
-        if token and request.is_file() and request.read_text(encoding="ascii")==token:
+        if payload and request.is_file() and request.read_text(encoding="ascii") == payload:
             request.unlink()
 
 
@@ -89,5 +91,6 @@ if __name__ == "__main__":
     parser.add_argument("--new-campaign",action="store_true",required=True,help="Replace the story autosave after backup")
     parser.add_argument("--exe",type=Path,default=DEFAULT_JWE_LOG.with_name("JWE.exe"))
     parser.add_argument("--campaign-dir",type=Path,default=RUNTIME / datetime.now().strftime("career-%Y%m%d-%H%M%S"))
+    parser.add_argument("--unattended", action="store_true", help="Show contract offers without pausing this automated career")
     args = parser.parse_args()
-    launch(args.exe,args.campaign_dir)
+    launch(args.exe, args.campaign_dir, unattended=args.unattended)

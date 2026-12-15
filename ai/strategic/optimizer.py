@@ -103,6 +103,7 @@ class StrategicOptimizer:
         self._cooldowns: dict[str, float] = {}
         self._connect_attempts: dict[str, int] = {}
         self._tutorial_build_attempts: int = 0
+        self._gallery_attempts = 0
         self.last_diagnosis: Optional[str] = None
         self._enclosure_seq: int = 1
 
@@ -160,14 +161,30 @@ class StrategicOptimizer:
         priority: str = "normal",
         preferred_xz: Optional[Vec2 | tuple[float, float]] = None,
     ) -> Optional[CommandItem]:
+        ops = building_type in ESSENTIAL_OPS_BUILDINGS
+        exhausted = [
+            pt for kind in (ESSENTIAL_OPS_BUILDINGS if ops else (building_type,))
+            for pt in world.exhausted_sites.get(kind, [])
+        ]
+        if world.island_id == "Matanceros":
+            preferred_xz = {"ExpeditionCentre": (-520, -40), "ClothesShop": (-554, -94),
+                            "FastFood": (-210, 50)}.get(building_type, preferred_xz)
         site = find_buildable_site(
             buildable_map=world.buildable_map,
             preferred_xz=preferred_xz if preferred_xz is not None else self._preferred_xz(world),
             min_clearance_m=self.min_clearance_m,
-            existing_buildings=[*world.buildings, *world.exhausted_sites.get(building_type, [])],
+            network_nodes=world.network_nodes,
+            network_clearance_m=24 if ops else 14,
+            existing_buildings=[*world.buildings, *exhausted],
         )
         if site is None:
             return None
+        rotation = 0.0
+        if world.island_id == "Matanceros" and building_type == "ClothesShop" and site == Vec2(-554, -94):
+            rotation = 90.0
+        if building_type == "ExpeditionCentre" and world.island_id == "Matanceros" and site == Vec2(-514, -34):
+            # Successful offset from the original 20 m map cell in the baseline career.
+            site, rotation = Vec2(-519.66, -39.66), 225.0
         return CommandItem(
             cmd_id=self._cmd_id("strat-build"),
             type="build_place",
@@ -175,7 +192,7 @@ class StrategicOptimizer:
             params={
                 "building_type": building_type,
                 "position": {"x": site.x, "y": 0.0, "z": site.z},
-                "rotation_deg": 0.0,
+                "rotation_deg": rotation,
                 "flatten": True,
             },
         )
@@ -184,7 +201,8 @@ class StrategicOptimizer:
     def _is_excluded_from_connection(b: Any) -> bool:
         """Buildings under construction, damaged/surging/sabotaged, under repair, or switched off."""
         return bool(
-            getattr(b, "is_complete", None) is False
+            b.is_feeder
+            or getattr(b, "is_complete", None) is False
             or getattr(b, "is_damaged", None) is True
             or getattr(b, "is_surging", None) is True
             or getattr(b, "is_sabotaged", None) is True
@@ -340,6 +358,7 @@ class StrategicOptimizer:
             buildable_map=world.buildable_map,
             preferred_xz=self._preferred_xz(world),
             min_clearance_m=max(self.min_clearance_m, 25.0),
+            network_nodes=world.network_nodes,
             existing_buildings=[*world.buildings, *[(cx, cz) for cx, cz, _ in existing]],
         )
         if site_pt is None:
@@ -447,6 +466,46 @@ class StrategicOptimizer:
 
         return ready[0].hatchery_id or ready[0].id
 
+    def _starter_expansion(self, world: WorldModel, now: float, budget: float) -> Optional[CommandItem]:
+        # The first gallery faces local +Z. Its path junction is at local Z=-14.86.
+        # Place on the same straight wall as the hatchery, west of both release posts.
+        key = "starter:gallery"
+        if (budget > 200_000 and not self._has_building_type(world, "viewinggallery")
+                and self._ready(key, 45, now)):
+            self._mark(key, now)
+            self.last_diagnosis = key
+            self._gallery_attempts += 1
+            x = (-488, -498, -480)[(self._gallery_attempts - 1) % 3]
+            return CommandItem(cmd_id=self._cmd_id("gallery"), type="build_place", priority="high",
+                               params={"building_type": "ViewingGallery", "require_wall": True,
+                                       "position": {"x": x, "y": -53.92, "z": 58.1 + (x + 488) * 0.217},
+                                       "rotation_deg": 347.76, "flatten": True})
+
+        hatch = next((b for b in world.buildings if b.is_hatchery and b.is_operational), None)
+        if not hatch or not world.campaign or not world.dinosaurs:
+            return None
+        hid = hatch.hatchery_id or hatch.id
+        key = f"release:{hid}"
+        if hatch.hatchery_ready_count and self._ready(key, self.release_cooldown_sec, now):
+            self._mark(key, now)
+            self.last_diagnosis = key
+            return CommandItem(cmd_id=self._cmd_id("release"), type="hatchery_release", priority="high",
+                               params={"hatchery_id": hid})
+        if hatch.hatchery_ready_count or hatch.hatchery_incubating or not hatch.hatchery_available_space:
+            return None
+        key = "starter:incubate"
+        if not self._ready(key, 30, now) or len(world.dinosaurs) >= 8:
+            return None
+        genomes = {g.species_id for g in world.campaign.viable_genomes if g.percentage >= 50}
+        for species, target in (("Triceratops", 3), ("Edmontosaurus", 2), ("Struthiomimus", 3)):
+            count = sum(species in (d.name or "") or d.species == species for d in world.dinosaurs)
+            if species in genomes and count < target and budget >= SPECIES_CATALOG[species].base_cost:
+                self._mark(key, now)
+                self.last_diagnosis = f"{key}:{species}"
+                return CommandItem(cmd_id=self._cmd_id("starter-inc"), type="hatchery_incubate",
+                                   priority="normal", params={"hatchery_id": hid, "species_id": species})
+        return None
+
     def _handle_tutorial(
         self,
         world: WorldModel,
@@ -494,6 +553,14 @@ class StrategicOptimizer:
                 (span_x, 0.0, 90.0),
                 (-span_x, 0.0, 270.0),
             )
+            wall = world.island_id == "Matanceros" and math.hypot(box.x + 447, box.z - 43) < 1
+            if wall and not any(n.network == "Wall" for n in world.network_nodes):
+                self.last_diagnosis = "tutorial:waiting_wall_nodes"
+                return []
+            if wall:
+                # Tutorial box yaw points local +X (release) into the north paddock.
+                # Live BuildFoundation.Confirm and CommitPreview, Matanceros TutorialMission1.
+                candidates = ((13.76, 4.176, 257.76),)
             dx, dz, rot_deg = candidates[self._tutorial_build_attempts % len(candidates)]
             self._tutorial_build_attempts += 1
             self._mark(key, now)
@@ -505,8 +572,10 @@ class StrategicOptimizer:
                     priority="high",
                     params={
                         "building_type": REAL_BUILDING_IDS.get("hatchery", "Hatchery"),
-                        "position": {"x": float(box.x) + dx, "y": float(box.y), "z": float(box.z) + dz},
+                        "position": {"x": float(box.x) + dx, "y": -53.922 if wall else float(box.y), "z": float(box.z) + dz},
                         "rotation_deg": float(rot_deg),
+                        "require_wall": wall,
+                        **({"wall_cursor": {"x": -438.276, "y": -53.922, "z": 66.288, "yaw": 260}} if wall else {}),
                         "flatten": True,
                     },
                 )
@@ -600,6 +669,25 @@ class StrategicOptimizer:
             self.last_diagnosis = "phase:PERFECT_WORLD"
             return self.perfect_architect.evaluate(world, self.saga_runner, profile, now=now)
 
+        # Keep the first Matanceros feeder in the dry southern part of the starter pen.
+        if world.island_id == "Matanceros" and any(b.is_hatchery for b in world.buildings) and any(
+            n.network == "Wall" and n.position and -550 < n.position.x < -400 and 30 < n.position.z < 90
+            for n in world.network_nodes
+        ):
+            feeder = REAL_BUILDING_IDS["herbivore_feeder"]
+            if not any(b.type == feeder and b.position
+                       and -570 < b.position.x < -370 and 80 < b.position.z < 220 for b in world.buildings):
+                key = "starter:feeder"
+                if self._ready(key, 8, now):
+                    sites = [(-480, 104), (-510, 96), (-450, 108), (-530, 120), (-420, 112)]
+                    x, z = sites[len(world.exhausted_sites.get(feeder, [])) % len(sites)]
+                    self._mark(key, now)
+                    self.last_diagnosis = key
+                    return [CommandItem(cmd_id=self._cmd_id("feed"), type="build_place", priority="high",
+                                        params={"building_type": feeder, "position": {"x": x, "y": 0, "z": z},
+                                                "flatten": True})]
+                return []
+
         # 1. Connect unconnected / unpowered / offline buildings via SagaRunner (eliminates deadlock)
         connect_cmds = self._try_connect_offline_buildings(world, now)
         if connect_cmds:
@@ -629,17 +717,33 @@ class StrategicOptimizer:
                     return [cmd]
             return []
 
+        starter = world.island_id == "Matanceros" and any(
+            b.type == REAL_BUILDING_IDS["herbivore_feeder"] and b.position
+            and -570 < b.position.x < -370 and 80 < b.position.z < 220 for b in world.buildings
+        )
+        if starter:
+            cmd = self._starter_expansion(world, now, avail_capex)
+            if cmd:
+                return [cmd]
+
         # 3. Missing essential ops buildings
         for ops_type in ESSENTIAL_OPS_BUILDINGS:
+            if starter and ops_type in ("ACU", "RangerCentre") and (
+                avail_capex < 650_000 or (ops_type == "ACU" and avail_capex < 1_000_000)
+            ):
+                continue
             if not self._has_ops_building(world, ops_type):
                 key = f"build:{ops_type}"
-                if self._ready(key, self.build_cooldown_sec, now):
+                failures = len(world.exhausted_sites.get(ops_type, []))
+                delay = self.build_cooldown_sec * (2 ** min(failures, 3))
+                if self._ready(key, delay, now):
                     cmd = self._make_build_command(world, ops_type, priority="normal")
                     if cmd is not None:
                         self.last_diagnosis = f"bottleneck:missing_ops:{ops_type}"
                         self._mark(key, now)
                         return [cmd]
-                return []
+                # A cooling or landlocked facility must not monopolize this tick.
+                continue
 
         # 4. Storm defense coverage on storm-prone islands (Muerta, Pena, Sorna, Nublar)
         storm_bldg = REAL_BUILDING_IDS.get("storm_defense", "StormDefenceStation")
@@ -681,6 +785,12 @@ class StrategicOptimizer:
 
             deficits.sort(key=lambda t: t[0])
             for val, metric, building_type in deficits:
+                if starter and (
+                    building_type not in ("FastFood", "ClothesShop") or avail_capex < 200_000
+                ):
+                    continue
+                if starter and self._has_building_type(world, building_type.lower()):
+                    continue
                 if metric == "transport":
                     mono_cmds = self._try_monorail_loop(world, profile, now)
                     if mono_cmds:
@@ -721,6 +831,10 @@ class StrategicOptimizer:
                         )
                     ]
 
+        if starter and (self.phase_fsm.phase in ("BOOTSTRAP", "POSITIVE_CASHFLOW") or len(world.dinosaurs) < 8):
+            # Reserve the starter paddock for compatible herbivores.
+            return []
+
         # 7. Active build_enclosure saga progression or new enclosure / incubation planning
         if self.saga_runner.has_active("build_enclosure"):
             saga_cmds = self.saga_runner.tick(world, now=now)
@@ -753,7 +867,7 @@ class StrategicOptimizer:
                         feeder_type = (
                             REAL_BUILDING_IDS.get("carnivore_feeder", "CarnivoreFeeder")
                             if (spec is not None and spec.diet == "carnivore")
-                            else REAL_BUILDING_IDS.get("herbivore_feeder", "HerbivoreFeeder")
+                            else REAL_BUILDING_IDS.get("herbivore_feeder", "HerbivoreFeeder_Ground")
                         )
                         saga = make_build_enclosure_saga(
                             enclosure_id=f"{enc_id}-{decision.species_id}",

@@ -345,11 +345,28 @@ def make_connect_building_saga(
                         corner_pt[0] - path_target[0], corner_pt[1] - path_target[1]
                     ) >= 4.0:
                         waypoints.append(corner_pt)
+            # On the starting island the usual turn cuts through the hatchery.
+            # Continue south of it before turning toward the supplied path junction.
+            resume = False
+            if (world.island_id == "Matanceros" and bldg_obj and bldg_obj.type == "ViewingGallery"
+                    and math.dist(anchor_xz, (-487, 43.12)) < 1):
+                target = next((n.position for n in world.network_nodes if n.network == "Path"
+                               and n.position and math.hypot(n.position.x + 443.86, n.position.z + 18.97) < 1), None)
+                if target:
+                    path_target = (target.x, target.z)
+                    waypoints = [anchor_xz, (-487, 28.12), (-487, -5)]
+                    for i in (2, 1):
+                        if any(n.network == "Path" and n.position and
+                               math.dist((n.position.x, n.position.z), waypoints[i]) < 1
+                               for n in world.network_nodes):
+                            waypoints = waypoints[i:]
+                            resume = True
+                            break
             waypoints.append(path_target)
 
             all_segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
             for w0, w1 in zip(waypoints, waypoints[1:]):
-                all_segs.extend(_subdivide_segment(w0, w1, max_len=45.0))
+                all_segs.extend(_subdivide_segment(w0, w1, max_len=46.0))
 
             for seg_idx, (p0, p1) in enumerate(all_segs):
                 path_params: dict[str, Any] = {
@@ -358,7 +375,7 @@ def make_connect_building_saga(
                     "start": {"x": p0[0], "z": p0[1]},
                     "end": {"x": p1[0], "z": p1[1]},
                 }
-                if seg_idx == 0:
+                if seg_idx == 0 and not resume:
                     path_params["from_building_id"] = building_id
                 steps.append(
                     SagaStep(
@@ -393,9 +410,13 @@ def make_connect_building_saga(
                     buildable_map=world.buildable_map,
                     preferred_xz=preferred,
                     min_clearance_m=15.0,
+                    network_nodes=world.network_nodes,
                     existing_buildings=world.buildings,
                 )
             sub_xz = (float(site.x), float(site.z)) if site is not None else preferred
+            if world.island_id == "Matanceros" and math.dist((bx, bz), (-554, -94)) < 1:
+                # Avoid the research centre and keep the real substation and route origin aligned.
+                sub_xz = (-530, -114)
             steps.append(
                 SagaStep(
                     command=CommandItem(
@@ -438,7 +459,12 @@ def make_connect_building_saga(
                 power_target = (float(ps.position.x), float(ps.position.z))
 
         if power_target is not None:
-            for p0, p1 in _subdivide_segment(power_origin, power_target, max_len=80.0):
+            spans = _subdivide_segment(power_origin, power_target, max_len=80.0)
+            if (world.island_id == "Matanceros" and math.dist(power_origin, (-530, -114)) < 1
+                    and math.dist(power_target, (-443.605, -75.104)) < 1):
+                bend = (-478, -141)
+                spans = [(power_origin, bend), (bend, power_target)]
+            for p0, p1 in spans:
                 steps.append(
                     SagaStep(
                         command=CommandItem(
@@ -486,6 +512,7 @@ def _outward_site(
             buildable_map=world.buildable_map,
             preferred_xz=pref,
             min_clearance_m=min_clearance_m,
+            network_nodes=world.network_nodes,
             existing_buildings=world.buildings,
         )
         if site is not None:
@@ -502,7 +529,7 @@ def make_build_enclosure_saga(
     theme: str = "Herbivore",
     wall_element: str = "WireElement",
     curve_offset_m: float = 0.0,
-    feeder_type: str = "HerbivoreFeeder",
+    feeder_type: str = "HerbivoreFeeder_Ground",
     habitat_brushes: Optional[list[dict]] = None,
     build_gallery: bool = True,
     build_hatchery: bool = True,

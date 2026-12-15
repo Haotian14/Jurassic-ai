@@ -80,7 +80,7 @@ local DELTA_INTERVAL_SEC     = 2.0
 local MACRO_INTERVAL_SEC     = 5.0
 local CMD_POLL_INTERVAL      = 0.2
 local MAX_TRACE_LINE_BYTES   = 3450
-local MAX_NETWORK_NODES      = 120
+local MAX_NETWORK_NODES      = 512
 local MAX_AVAILABLE_TECHS    = 25
 
 -----------------------------------------------------------------------
@@ -1158,6 +1158,19 @@ JurassicAIBridge._ReadNetworkNodes = function(self)
         return _FinalizeArray(result)
     end
 
+    -- Export each real edge once. Junction order does not represent connectivity.
+    local links = {}
+    local connections = _SafeCall(function() return civilEngAPI:GetConnections() end)
+    for _, conn in ipairs(connections or {}) do
+        if _SafeCall(function() return civilEngAPI:IsFoundationReal(conn) end) then
+            local ok, a, b = pcall(function() return civilEngAPI:GetConnectionJunctions(conn) end)
+            if ok and a and b then
+                links[a] = links[a] or {}
+                links[a][#links[a]+1] = tostring(b)
+            end
+        end
+    end
+
     local stride = 1
     if #tJuncs > MAX_NETWORK_NODES then
         stride = math.ceil(#tJuncs / MAX_NETWORK_NODES)
@@ -1183,6 +1196,7 @@ JurassicAIBridge._ReadNetworkNodes = function(self)
                     result[#result + 1] = {
                         id       = tostring(junc),
                         network  = sNet,
+                        links    = links[junc],
                         position = self:_ReadEntityPosition(junc),
                     }
                     if #result >= MAX_NETWORK_NODES then

@@ -35,7 +35,8 @@ AutoEnter.Advance = function(self, dt)
             return
         end
         local request = api.debug.ReadStringFromFile(REQUEST)
-        if request ~= self.token then return end
+        AutoEnter.nonblockingContracts = request == self.token .. "-unattended"
+        if request ~= self.token and not AutoEnter.nonblockingContracts then return end
         consumed, self.done = true, true
         local owner = api.player.GetGameOwner()
         if not api.player.IsValid(owner) then

@@ -123,6 +123,7 @@ class BuildingState(BaseModel):
     is_surging: Optional[bool] = None
     is_sabotaged: Optional[bool] = None
     health: Optional[float] = None
+    is_feeder: Optional[bool] = None
     feeder_reserves: Optional[float] = None
     is_hatchery: Optional[bool] = None
     hatchery_id: Optional[str] = None
@@ -163,6 +164,7 @@ class NetworkNodeState(BaseModel):
 
     id: str
     network: str
+    links: list[str] = Field(default_factory=list)
     position: Optional[Vec3] = None
 
     @field_validator("id", mode="before")

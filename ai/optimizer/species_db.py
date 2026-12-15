@@ -56,7 +56,7 @@ REAL_BUILDING_IDS: dict[str, str] = {
     "restroom": "Restroom",
     "storm_defense": "StormDefenceStation",
     "gate": "RangerGate",
-    "herbivore_feeder": "HerbivoreFeeder",
+    "herbivore_feeder": "HerbivoreFeeder_Ground",
     "carnivore_feeder": "CarnivoreFeeder",
 }
 

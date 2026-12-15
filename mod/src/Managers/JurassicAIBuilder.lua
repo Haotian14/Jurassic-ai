@@ -954,7 +954,60 @@ JurassicAIBuilder._PreparePreview = function(self, job, worldAPIs, onComplete)
                 job.buildingEntity, job.transQ, DEFAULT_SNAP_RANGE_M, DEFAULT_GRADIENT_DEG, DEFAULT_FLATTEN_MARGIN_M
             )
         end)
-        local targetQ = snappedQ or job.transQ
+        local targetQ = job.wallTransform or snappedQ or job.transQ
+
+        -- Editors.Building.BuildFoundation.Update returns the setup, not a TransformQ.
+        -- Mirror AddUndoOperations and BuildingMode.CreateReplacementConnection.
+        if job.params.require_wall and not job.wallTransform then
+            local ce = worldAPIs.civileng
+            local ok, err = pcall(function()
+                api.transform.SetTransform(job.buildingEntity, targetQ)
+                local cursor = targetQ
+                local pos = job.params.wall_cursor
+                if pos then
+                    cursor = self._TransformQ.FromOrPos(
+                        self._Quaternion.FromAxisAngle(self._Vector3.YAxis, math.rad(pos.yaw)),
+                        self._Vector3:new(pos.x, pos.y, pos.z))
+                end
+                local setup = ce:FindBestBuildFoundationSetup(job.buildingEntity, cursor, {})
+                local joins = {}
+                for _, j in pairs(setup.JoinList or {}) do joins[#joins+1] = j end
+                if #joins ~= 2 or joins[1].Child == joins[2].Child or joins[1].Junction == joins[2].Junction then
+                    global.error("Expected two wall joins, got " .. tostring(#joins))
+                end
+                job.wallJoins = {}
+                job.completionToken = api.entity.CreateRequestCompletionToken()
+                for _, j in ipairs(joins) do
+                    if not j.Connection then
+                        global.error("Missing replacement for " .. tostring(j.Connection))
+                    end
+                    local network, element, width = ce:GetConnectionNetworkElementWidth(j.Connection)
+                    if network ~= ce:GetNetworkEntity("Wall") then global.error("Expected Wall") end
+                    local a, b = ce:GetConnectionJunctions(j.Connection)
+                    if j.Junction ~= a and j.Junction ~= b then global.error("Unexpected wall endpoint") end
+                    local start = api.transform.CalculateWorldTransform(j.Child)
+                    local finish = api.transform.CalculateWorldTransform(j.Junction)
+                    local delta = (finish:GetPos() - start:GetPos()) / 3
+                    local u, v = start:ToLocalDir(delta), finish:ToLocalDir(delta * -1)
+                    local ent = api.entity.InstantiatePrefab("ConnectionFoundation", nil, job.completionToken,
+                        targetQ, network, false, {
+                            Network = network, Element = element, Width = width,
+                            StartEntity = j.Child, EndEntity = j.Junction,
+                            StartControlOffset = self._Vector2:new(u:GetX(), u:GetZ()),
+                            EndControlOffset = self._Vector2:new(v:GetX(), v:GetZ()),
+                        })
+                    if not ent then global.error("Missing replacement") end
+                    job.tempEntities[#job.tempEntities+1] = ent
+                    job.wallJoins[#job.wallJoins+1] = ent
+                end
+                job.wallTransform, job.oldWalls = targetQ, setup.RemoveList
+                job.state, job.stateTime = "WAIT_INSTANTIATE", 0
+            end)
+            if not ok then
+                self:_BeginCancelOrFail(job, worldAPIs, onComplete, "rejected", "WALL_JOIN_FAILED", tostring(err))
+            end
+            return
+        end
 
         if job.cmd_type == "gate_place" and worldAPIs.civileng.FindBestBuildFoundationSetup then
             local tSetup = {}
@@ -979,7 +1032,13 @@ JurassicAIBuilder._PreparePreview = function(self, job, worldAPIs, onComplete)
         job.placedQ = targetQ
 
         local _, bfErr = _SafeCall(function()
+            for entity in pairs(job.oldWalls or {}) do
+                worldAPIs.civileng:DestroyFoundation(hierarchy, entity)
+            end
             worldAPIs.civileng:BuildFoundation(hierarchy, job.buildingEntity)
+            for _, join in ipairs(job.wallJoins or {}) do
+                worldAPIs.civileng:BuildReplacementFoundation(hierarchy, join)
+            end
         end)
         if bfErr then
             self:_BeginCancelOrFail(job, worldAPIs, onComplete, "error", "BUILD_FAILED", "BuildFoundation failed: " .. tostring(bfErr))
